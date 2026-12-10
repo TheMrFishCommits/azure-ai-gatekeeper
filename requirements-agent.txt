@@ -1,0 +1,9 @@
+# Required for the per-user session auth agent:
+msal>=1.30.0
+
+# Recommended on Entra-joined / AVD / RDS Windows hosts for silent Windows SSO (WAM):
+msal[broker]>=1.30.0
+
+# Optional: Windows system tray icon (Sign In / Status / Sign Out)
+pystray>=0.19.5
+Pillow>=10.0.0

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "azure-ai-gatekeeper"
+version = "0.1.0"
+description = "Per-user Windows SID-isolated localhost proxy for Azure AI Gateway with Microsoft Entra ID auth"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+agent = [
+    "msal>=1.30.0",
+]
+broker = [
+    "msal[broker]>=1.30.0",
+]
+tray = [
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+]
+winservice = [
+    "pywin32>=306",
+]
+
+[project.scripts]
+azure-ai-gatekeeper = "azure_ai_gatekeeper.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "B", "S", "UP", "SIM", "C4"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["msal", "pystray", "PIL", "PIL.*", "servicemanager", "win32event", "win32service", "win32serviceutil"]
+ignore_missing_imports = true
+

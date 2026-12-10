@@ -1,0 +1,113 @@
+# Azure AI Gatekeeper Configuration
+# Deploy to: C:\ProgramData\AzureAIGatekeeper\config.toml
+# NTFS ACL: SYSTEM (Full), Administrators (Full), Users (Read-Only)
+#
+# Contains NO secrets: user Entra ID tokens are stored encrypted per-user
+# via Windows DPAPI in %LOCALAPPDATA%\AzureAIGatekeeper\msal_token_cache.dpapi,
+# and API keys are passed through from each AI harness.
+
+[proxy]
+# Shared localhost address every AI harness on the Terminal Server points to.
+listen_host = "127.0.0.1"
+# Also listen on [::1] so Node.js/Python harnesses resolving "localhost" to IPv6 work with zero delay.
+listen_ipv6 = true
+listen_port = 4000
+
+# Base URL of your Azure API Management (AI Gateway) instance.
+# Any request path (e.g. /openai/v1/chat/completions or /anthropic/v1/messages)
+# is appended cleanly to this URL.
+upstream_base_url = "https://your-ai-gateway.azure-api.net"
+
+# Network timeouts (seconds) — generous read timeout for long SSE LLM streams.
+connect_timeout_seconds = 30.0
+read_timeout_seconds = 600.0
+max_concurrent_requests = 256
+
+# Named Pipe prefix: each user's agent listens on \\.\pipe\<pipe_prefix>-<USER_SID>
+pipe_prefix = "AzureAIGatekeeper"
+pipe_wait_timeout_ms = 5000
+
+# Reject SYSTEM / LocalService / NetworkService callers from using user proxy routes.
+reject_system_callers = true
+
+# If Azure AI Gateway returns 401 (e.g., expired token or CAE claims challenge),
+# ask the user's agent for a fresh token and retry once.
+retry_on_upstream_401 = true
+
+# TLS verification. Windows Root/Intermediate CAs are loaded automatically by Python.
+verify_tls = true
+# Optional custom CA bundle PEM path (leave blank to use Windows certificate store):
+ca_bundle = ""
+# Optional corporate outbound proxy URL (e.g. "http://proxy.corp.local:8080").
+# Leave blank to respect HTTPS_PROXY / HTTP_PROXY environment variables.
+outbound_proxy = ""
+
+log_level = "INFO"
+
+[headers]
+# Ordered headers inspected to extract the harness-supplied API key.
+# Works out of the box with OpenAI, Anthropic/Claude Code, Azure OpenAI, APIM, and Gemini harnesses.
+extract_api_key_headers = [
+    "Ocp-Apim-Subscription-Key",
+    "api-key",
+    "x-api-key",
+    "x-goog-api-key",
+    "Authorization",
+]
+# Optional query parameters checked if no API key header was provided.
+extract_api_key_query_params = ["subscription-key", "api-key", "key"]
+strip_extracted_query_param = true
+
+# Header(s) set on the upstream Azure AI Gateway request with the harness API key.
+# Adjust to ["Ocp-Apim-Subscription-Key"] or ["api-key"] if your APIM policy expects only one.
+upstream_api_key_headers = ["Ocp-Apim-Subscription-Key", "api-key"]
+
+# Header where the authenticated user's Microsoft Entra ID JWT is injected.
+jwt_header_name = "Authorization"
+jwt_header_prefix = "Bearer "
+
+# Require the harness to send an API key (returns 401 if missing).
+require_api_key = true
+
+# Incoming auth headers stripped before applying remapped upstream headers.
+strip_client_auth_headers = [
+    "Authorization",
+    "Ocp-Apim-Subscription-Key",
+    "api-key",
+    "x-api-key",
+    "x-goog-api-key",
+]
+
+[auth]
+# Your Microsoft Entra ID Tenant ID (GUID) or domain (e.g. "contoso.onmicrosoft.com").
+tenant_id = "00000000-0000-0000-0000-000000000000"
+
+# Public Client App Registration Client ID in Microsoft Entra ID.
+# Redirect URIs needed in Entra ID (Mobile and desktop applications):
+#   - http://localhost
+#   - ms-appx-web://microsoft.aad.brokerplugin/<client_id>   (for Windows WAM SSO)
+client_id = "11111111-1111-1111-1111-111111111111"
+
+# OAuth2 scope(s) validated by your Azure AI Gateway (APIM validate-azure-ad-token policy).
+# Examples:
+#   - Custom API scope exposed on your APIM/Gateway app registration:
+#     ["api://22222222-2222-2222-2222-222222222222/AI.Access"]
+#   - Or Azure Cognitive Services scope:
+#     ["https://cognitiveservices.azure.com/.default"]
+scopes = ["api://22222222-2222-2222-2222-222222222222/AI.Access"]
+
+# Authentication flow:
+#   "auto"        -> Windows WAM silent SSO if msal[broker] is installed, else browser PKCE
+#   "broker"      -> Windows WAM broker only
+#   "interactive" -> Always use browser OAuth2 PKCE on http://localhost
+#   "device_code" -> Device code flow (useful if no browser is available)
+auth_flow = "auto"
+
+# Automatically pop up Microsoft login in the user's session if no cached token exists.
+auto_interactive_login = true
+
+# Refresh cached tokens proactively when fewer than this many seconds remain.
+token_expiry_buffer_seconds = 120
+
+# Show a Windows system tray icon (requires pystray + Pillow).
+enable_tray = true
