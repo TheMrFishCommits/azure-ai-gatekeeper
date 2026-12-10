@@ -123,7 +123,7 @@ if ($writeNewConfig) {
         Write-Host ""
         Write-Host "Enter your Azure AI Gateway & Microsoft Entra ID settings:" -ForegroundColor Yellow
         if (-not $UpstreamBaseUrl) {
-            $UpstreamBaseUrl = Read-Host "  Azure AI Gateway URL (e.g. https://my-gw.azure-api.net)"
+            $UpstreamBaseUrl = Read-Host "  Azure AI Gateway URL (dedicated AI Gateway or APIM endpoint)"
         }
         if (-not $TenantId) {
             $TenantId = Read-Host "  Entra ID Tenant ID (GUID or contoso.onmicrosoft.com)"
@@ -271,4 +271,4 @@ Write-Host ""
 Write-Host "For end users:"
 Write-Host "  - On next Windows logon, the Microsoft auth tray icon starts automatically."
 Write-Host "  - Users currently logged in can double-click Check-MyProxy.cmd to start & verify now."
-Write-Host "  - Point any AI harness at http://127.0.0.1:$ListenPort with its APIM API key."
+Write-Host "  - Point any AI harness at http://127.0.0.1:$ListenPort with its gateway API key."

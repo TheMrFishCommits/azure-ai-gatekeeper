@@ -1,11 +1,11 @@
 # Azure AI Gatekeeper for Windows Terminal Servers
 
-A local Windows model proxy that lets **any AI harness** (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, Cursor, OpenAI/Anthropic/Azure/Gemini SDKs) authenticate through **Azure AI Gateway (APIM)** requiring **both a per-user Microsoft Entra ID JWT and an API key**—with strict **kernel-enforced per-user isolation on multi-user Windows Terminal Servers (RDSH / AVD)**.
+A local Windows model proxy that lets **any AI harness** (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, Cursor, OpenAI/Anthropic/Azure/Gemini SDKs) authenticate through **Azure AI Gateway**—whether deployed via the dedicated [Azure AI Gateway](https://ai.gateway.azure.com/) resource or **Azure API Management (APIM)**—when the gateway requires **both a per-user Microsoft Entra ID JWT and an API key**, with strict **kernel-enforced per-user isolation on multi-user Windows Terminal Servers (RDSH / AVD)**.
 
 ## Why This Approach?
 
 1. **AI harnesses only speak static API keys, not Microsoft Entra ID.**  
-   Enterprise Azure AI Gateways (APIM) commonly require *two* credentials on every call: an APIM subscription/API key (`Ocp-Apim-Subscription-Key` / `api-key`) **and** a short-lived, per-user Microsoft Entra ID JWT (`Authorization: Bearer`) for identity, RBAC, quota, and audit logging. Almost all AI coding harnesses only have a single API-key field—and many (like OpenAI-compatible tools) put that key in `Authorization: Bearer`, colliding directly with the JWT header. A local proxy remaps the harness's API key into the APIM header and injects the user's Entra ID JWT transparently so **any** harness works without forks or plugins.
+   Enterprise Azure AI Gateways (either the dedicated [Azure AI Gateway](https://ai.gateway.azure.com/) resource or APIM-backed AI Gateways) commonly require *two* credentials on every call: a gateway API/subscription key (`Ocp-Apim-Subscription-Key` / `api-key`) **and** a short-lived, per-user Microsoft Entra ID JWT (`Authorization: Bearer`) for identity, RBAC, quota, and audit logging. Almost all AI coding harnesses only have a single API-key field—and many (like OpenAI-compatible tools) put that key in `Authorization: Bearer`, colliding directly with the JWT header. A local proxy remaps the harness's API key into the gateway's expected API-key header and injects the user's Entra ID JWT transparently so **any** harness works without forks or plugins.
 
 2. **A normal `localhost` proxy is unsafe on Windows Terminal Servers.**  
    On Windows (RDSH / AVD multi-session), `127.0.0.1` and `::1` are **machine-global, not session-isolated**.
@@ -55,7 +55,7 @@ A local Windows model proxy that lets **any AI harness** (Claude Code, Codex, Cl
 
 1. Log in to Windows—the **Azure AI Gatekeeper** tray icon starts automatically.
 2. Double-click **`Check-MyProxy.cmd`** (or right-click the tray icon -> **Sign in to Microsoft**) to verify or sign in.
-3. Point any AI harness at **`http://127.0.0.1:4000`** with its normal APIM API key.
+3. Point any AI harness at **`http://127.0.0.1:4000`** with its gateway API key.
 
 ---
 
@@ -65,7 +65,7 @@ A local Windows model proxy that lets **any AI harness** (Claude Code, Codex, Cl
 2. **Authentication** -> **Add a platform** -> **Mobile and desktop applications**:
    - Redirect URI 1: `http://localhost` (Browser OAuth2 PKCE)
    - Redirect URI 2: `ms-appx-web://microsoft.aad.brokerplugin/<YOUR_CLIENT_ID>` (Windows WAM silent SSO)
-3. **API permissions**: add the delegated scope validated by your Azure AI Gateway APIM `validate-azure-ad-token` policy (e.g. `api://<gateway-app-id>/AI.Access`) and grant admin consent if required.
+3. **API permissions**: add the delegated scope validated by your Azure AI Gateway's Entra ID auth policy (e.g. `api://<gateway-app-id>/AI.Access` or your gateway's configured audience/scope) and grant admin consent if required.
 
 ---
 
@@ -78,10 +78,10 @@ The proxy **always** extracts the harness-supplied API key and remaps it alongsi
 | `Authorization: Bearer <KEY>` (OpenAI/Codex/Cline) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
 | `x-api-key: <KEY>` (Claude Code/Anthropic) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
 | `api-key: <KEY>` (Azure OpenAI) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
-| `Ocp-Apim-Subscription-Key: <KEY>` (APIM) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
+| `Ocp-Apim-Subscription-Key: <KEY>` (APIM / AI Gateway) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
 | `x-goog-api-key: <KEY>` or `?key=<KEY>` (Gemini) | `Ocp-Apim-Subscription-Key: <KEY>` + `api-key: <KEY>` + `Authorization: Bearer <Entra JWT>` |
 
-*(Adjust `headers.upstream_api_key_headers` in `config.toml` if your APIM policy expects only one of `Ocp-Apim-Subscription-Key` or `api-key`.)*
+*(Adjust `headers.upstream_api_key_headers` in `config.toml` if your Azure AI Gateway expects only one of `Ocp-Apim-Subscription-Key` or `api-key`, or a custom API key header.)*
 
 ---
 

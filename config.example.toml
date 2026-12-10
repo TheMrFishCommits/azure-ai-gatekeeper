@@ -13,7 +13,9 @@ listen_host = "127.0.0.1"
 listen_ipv6 = true
 listen_port = 4000
 
-# Base URL of your Azure API Management (AI Gateway) instance.
+# Base URL of your Azure AI Gateway endpoint:
+#   - Dedicated Azure AI Gateway resource (https://ai.gateway.azure.com/), or
+#   - Azure API Management (APIM) AI Gateway (https://your-ai-gateway.azure-api.net)
 # Any request path (e.g. /openai/v1/chat/completions or /anthropic/v1/messages)
 # is appended cleanly to this URL.
 upstream_base_url = "https://your-ai-gateway.azure-api.net"

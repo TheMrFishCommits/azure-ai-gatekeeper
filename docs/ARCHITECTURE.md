@@ -10,9 +10,9 @@
 
 Many AI coding harnesses and SDKs (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, OpenAI/Anthropic/Azure SDKs) only accept a single static **API key** and do not support interactive **Microsoft Entra ID** authentication.
 
-Meanwhile, enterprise **Azure AI Gateway (Azure API Management / APIM)** deployments commonly enforce **two simultaneous credentials** on every request:
-1. An **APIM Subscription / API Key** (`Ocp-Apim-Subscription-Key` and/or `api-key`)
-2. A **per-user Microsoft Entra ID JWT** (`Authorization: Bearer <jwt>`) validated by APIM's `validate-azure-ad-token` policy for user attribution, RBAC, quota, and audit logging.
+Meanwhile, enterprise **Azure AI Gateway** deployments—whether using the dedicated [Azure AI Gateway](https://ai.gateway.azure.com/) resource or **Azure API Management (APIM)**—commonly enforce **two simultaneous credentials** on every request:
+1. A **Gateway API / Subscription Key** (`Ocp-Apim-Subscription-Key` and/or `api-key`)
+2. A **per-user Microsoft Entra ID JWT** (`Authorization: Bearer <jwt>`) validated by the gateway's Entra ID auth policy (such as `validate-azure-ad-token`) for user attribution, RBAC, quota, and audit logging.
 
 On a single-user workstation, a naive localhost proxy suffices. On a **multi-user Windows Terminal Server**, however, the TCP/IP loopback interface (`127.0.0.1` and `::1`) is **machine-global rather than session-isolated**:
 - Two users cannot bind the same localhost port without colliding.
@@ -59,7 +59,7 @@ flowchart TB
 
     subgraph CLOUD["Microsoft Azure Cloud"]
         ENTRA["Microsoft Entra ID (WAM SSO / OAuth2 PKCE)"]
-        APIM["Azure AI Gateway / APIM (JWT + API Key Validation)"]
+        APIM["Azure AI Gateway (Dedicated AI Gateway or APIM)"]
         LLM["Azure OpenAI / AI Foundry Models"]
         APIM --> LLM
     end

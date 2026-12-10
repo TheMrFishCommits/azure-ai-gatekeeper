@@ -121,8 +121,8 @@ flowchart LR
         INJ["3. Inject Upstream Credentials\n+ Rewrite Host to APIM Host"]
     end
 
-    subgraph UPSTREAM["Azure AI Gateway (APIM)"]
-        OUT["Authorization: Bearer <User Entra ID JWT>\nOcp-Apim-Subscription-Key: <Harness KEY>\napi-key: <Harness KEY>\nHost: your-ai-gateway.azure-api.net"]
+    subgraph UPSTREAM["Azure AI Gateway (Dedicated Resource or APIM)"]
+        OUT["Authorization: Bearer <User Entra ID JWT>\nOcp-Apim-Subscription-Key: <Harness KEY>\napi-key: <Harness KEY>\nHost: <your-azure-ai-gateway-host>"]
     end
 
     H1 --> EX

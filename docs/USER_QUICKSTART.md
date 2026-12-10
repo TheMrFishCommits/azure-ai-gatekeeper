@@ -17,32 +17,32 @@ Everything runs automatically in the background—you only need to sign in to Mi
 
 ## Step 2: Point Any AI Harness at `http://127.0.0.1:4000`
 
-Use **your normal APIM API key**—the proxy handles your Microsoft login token automatically.
+Use **your normal Azure AI Gateway API key**—the proxy handles your Microsoft login token automatically.
 
 ### OpenAI-compatible tools (Codex, Cline, Roo Code, OpenCode, Continue, Aider)
 - **Base URL:** `http://127.0.0.1:4000/openai/v1` *(use the API path prefix your IT team gave you)*
-- **API Key:** `<your-apim-subscription-key>`
+- **API Key:** `<your-gateway-api-key>`
 
 PowerShell env vars:
 ```powershell
 $env:OPENAI_BASE_URL = "http://127.0.0.1:4000/openai/v1"
-$env:OPENAI_API_KEY  = "<your-apim-subscription-key>"
+$env:OPENAI_API_KEY  = "<your-gateway-api-key>"
 ```
 
 ### Claude Code / Anthropic SDK
-- **Base URL:** `http://127.0.0.1:4000/anthropic` *(use your APIM Claude path prefix)*
-- **API Key:** `<your-apim-subscription-key>`
+- **Base URL:** `http://127.0.0.1:4000/anthropic` *(use your gateway's Claude path prefix)*
+- **API Key:** `<your-gateway-api-key>`
 
 PowerShell env vars:
 ```powershell
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000/anthropic"
-$env:ANTHROPIC_API_KEY  = "<your-apim-subscription-key>"
+$env:ANTHROPIC_API_KEY  = "<your-gateway-api-key>"
 ```
 
 ### Azure OpenAI SDK
 ```powershell
 $env:AZURE_OPENAI_ENDPOINT = "http://127.0.0.1:4000"
-$env:AZURE_OPENAI_API_KEY  = "<your-apim-subscription-key>"
+$env:AZURE_OPENAI_API_KEY  = "<your-gateway-api-key>"
 ```
 
 ---
