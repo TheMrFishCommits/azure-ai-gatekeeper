@@ -2,6 +2,22 @@
 
 A local Windows model proxy that lets **any AI harness** (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, Cursor, OpenAI/Anthropic/Azure/Gemini SDKs) authenticate through **Azure AI Gateway (APIM)** requiring **both a per-user Microsoft Entra ID JWT and an API key**—with strict **kernel-enforced per-user isolation on multi-user Windows Terminal Servers (RDSH / AVD)**.
 
+## Why This Approach?
+
+1. **AI harnesses only speak static API keys, not Microsoft Entra ID.**  
+   Enterprise Azure AI Gateways (APIM) commonly require *two* credentials on every call: an APIM subscription/API key (`Ocp-Apim-Subscription-Key` / `api-key`) **and** a short-lived, per-user Microsoft Entra ID JWT (`Authorization: Bearer`) for identity, RBAC, quota, and audit logging. Almost all AI coding harnesses only have a single API-key field—and many (like OpenAI-compatible tools) put that key in `Authorization: Bearer`, colliding directly with the JWT header. A local proxy remaps the harness's API key into the APIM header and injects the user's Entra ID JWT transparently so **any** harness works without forks or plugins.
+
+2. **A normal `localhost` proxy is unsafe on Windows Terminal Servers.**  
+   On Windows (RDSH / AVD multi-session), `127.0.0.1` and `::1` are **machine-global, not session-isolated**.
+   - Hosting one shared localhost proxy with a single login means **every user on the server gets the same Entra ID JWT** (leaking one user's identity and quotas to everyone else).
+   - Running separate per-user proxies on different ports still fails security unless each proxy verifies who owns the connecting TCP socket (otherwise User B can connect to User A's localhost port), and per-user ports break standardized GPO / shared harness configs.
+
+3. **Why split into a `LocalSystem` Service + Per-User Session Agents?**
+   - **One shared URL for every user (`http://127.0.0.1:4000`):** Every user and GPO configures the exact same endpoint with zero port collisions.
+   - **Unforgeable kernel identity (`GetExtendedTcpTable` → `TokenUser` SID):** For every local TCP connection, the `LocalSystem` proxy asks the Windows kernel which process and Windows user SID opened the socket—impossible for another user to spoof.
+   - **Interactive auth belongs in the user's own desktop session:** Windows WAM silent SSO, browser OAuth2 PKCE popups, and user-scoped DPAPI token caches only work inside an interactive user session, never from Session 0 (`SYSTEM`). Mutually-authenticated per-user Named Pipes (`SECURITY_ANONYMOUS`, protected SDDL DACL, server/client PID checks) bridge the service to each user's agent without allowing pipe squatting or `SYSTEM` impersonation.
+   - **Minimal `SYSTEM` attack surface:** Because MSAL and the system tray UI live in the unprivileged per-user agent, the privileged `LocalSystem` proxy service runs on **Python's standard library only** (zero third-party runtime dependencies).
+
 ## Documentation
 
 - **[End-User Quick Start](docs/USER_QUICKSTART.md)** — 2-step guide for Terminal Server users.
