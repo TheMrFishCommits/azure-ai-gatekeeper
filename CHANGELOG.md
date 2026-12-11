@@ -41,6 +41,8 @@
   The agent keeps a listening pipe instance at all times (the next one is created before
   a connected one is handed to a worker), so concurrent requests wait instead of failing
   and the pipe name is never momentarily free.
+  A failing accept is logged and retried after a pause on a replacement instance instead of
+  in a tight loop, and stopping the agent waits for its accept loop to end.
 - **Logging.** Keys and tokens are masked on every log handler; request targets are logged
   without their query string.
 

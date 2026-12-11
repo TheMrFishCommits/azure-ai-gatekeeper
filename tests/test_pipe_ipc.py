@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import os
 import threading
 import time
@@ -176,6 +177,234 @@ class TestUninspectableClient(unittest.TestCase):
         self.assertEqual(client.sid, SYSTEM_SID)
         self.assertEqual(client.session_id, 0)
         self.assertEqual(client.pid, os.getpid())
+
+
+class TestAcceptLoopResilience(unittest.TestCase):
+    """The accept loop under failures that are injected at exact points.
+
+    ``ConnectNamedPipe`` is wrapped (and restored afterwards), so each test decides
+    what the loop sees and when, instead of depending on timing.
+    """
+
+    ERROR_NO_SYSTEM_RESOURCES = 1450
+
+    def setUp(self) -> None:
+        self.prefix = f"AIGatekeeperTest_{uuid.uuid4().hex[:8]}"
+        self.me = get_current_process_identity()
+        self.sddl = _optional_sandbox_sddl(self.me.sid)
+
+    def _server(self, prefix: str | None = None, **kwargs) -> UserNamedPipeServer:
+        return UserNamedPipeServer(
+            prefix or self.prefix,
+            lambda req, _client: {"ok": True, "id": req.get("id")},
+            sddl_override=self.sddl,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _pipe_name_exists(name: str) -> bool:
+        """True while the pipe has at least one instance (takes no connection)."""
+        if pipe_ipc._kernel32.WaitNamedPipeW(name, 1):
+            return True
+        return ctypes.get_last_error() != pipe_ipc.ERROR_FILE_NOT_FOUND
+
+    def _run_with_failing_connects(self, errors: list[int]) -> tuple[list[float], list[str]]:
+        """Fail the first ``len(errors)`` ConnectNamedPipe calls, then let the server work.
+
+        Returns the times of the failed calls and the warnings logged. Asserts that
+        the pipe name existed throughout and that a call is answered afterwards.
+        """
+        pending = list(errors)
+        failed_at: list[float] = []
+        recovered = threading.Event()
+        real_connect = pipe_ipc._kernel32.ConnectNamedPipe
+
+        def failing_connect(handle, overlapped):
+            if pending:
+                failed_at.append(time.monotonic())
+                ctypes.set_last_error(pending.pop(0))
+                return 0
+            recovered.set()
+            return real_connect(handle, overlapped)
+
+        srv = self._server()
+        name_missing = 0
+        with (
+            mock.patch.object(pipe_ipc._kernel32, "ConnectNamedPipe", failing_connect),
+            self.assertLogs(pipe_ipc.logger, level="WARNING") as logs,
+        ):
+            srv.start_background()
+            try:
+                deadline = time.monotonic() + 10
+                while not recovered.is_set() and time.monotonic() < deadline:
+                    if not self._pipe_name_exists(srv.pipe_name):
+                        name_missing += 1
+                self.assertTrue(recovered.is_set(), "the accept loop never listened again")
+                self.assertEqual(name_missing, 0, "the pipe name was absent while recovering")
+                resp = call_user_agent_pipe(self.prefix, self.me.sid, {"action": "ping", "id": 7})
+                self.assertEqual(resp, {"ok": True, "id": 7})
+            finally:
+                srv.stop()
+        # The probe itself must be able to tell: the name is gone once the server is.
+        self.assertFalse(self._pipe_name_exists(srv.pipe_name))
+        self.assertEqual(pending, [])
+        return failed_at, [r.getMessage() for r in logs.records]
+
+    def test_persistent_connect_error_warns_backs_off_and_recovers(self) -> None:
+        failed_at, warnings = self._run_with_failing_connects(
+            [self.ERROR_NO_SYSTEM_RESOURCES] * 5
+        )
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("ConnectNamedPipe failed 1 time(s)", warnings[0])
+        self.assertIn("WinError 1450", warnings[0])
+        # Waits of 0.05, 0.10, 0.15 and 0.20 s separate the five failures.
+        self.assertGreaterEqual(failed_at[-1] - failed_at[0], 0.4)
+
+    def test_client_left_fifty_times_in_a_row_warns_and_replaces_the_instance(self) -> None:
+        failed_at, warnings = self._run_with_failing_connects([pipe_ipc.ERROR_NO_DATA] * 50)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("ConnectNamedPipe failed 50 time(s)", warnings[0])
+        self.assertIn("WinError 232", warnings[0])
+        # 49 pauses of at least 10 ms each.
+        self.assertGreaterEqual(failed_at[-1] - failed_at[0], 0.4)
+
+    def test_other_error_after_a_client_left_is_reported_at_once(self) -> None:
+        _failed_at, warnings = self._run_with_failing_connects(
+            [pipe_ipc.ERROR_NO_DATA, self.ERROR_NO_SYSTEM_RESOURCES]
+        )
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("WinError 1450", warnings[0])
+
+    def _stop_right_after_a_client_left(self, serve_forever: bool) -> None:
+        """stop() while the loop is about to listen again on an instance a client left.
+
+        The loop is held just before each ConnectNamedPipe call. That puts stop()'s
+        first wake-up exactly where it cannot connect (the instance has been reset
+        and is not listening yet), so only a repeated wake-up ends the loop.
+        """
+        prefix = f"AIGatekeeperTest_{uuid.uuid4().hex[:8]}"
+        about_to_connect = threading.Semaphore(0)
+        may_connect = threading.Semaphore(0)
+        outcomes: list[tuple[int, int]] = []
+        real_connect = pipe_ipc._kernel32.ConnectNamedPipe
+
+        def held_connect(handle, overlapped):
+            about_to_connect.release()
+            may_connect.acquire()
+            ok = real_connect(handle, overlapped)
+            outcomes.append((int(ok), ctypes.get_last_error()))
+            return ok
+
+        srv = self._server(prefix)
+        first_wake_done = threading.Event()
+        real_wake = srv._wake_accept_loop
+
+        def counted_wake() -> None:
+            real_wake()
+            first_wake_done.set()
+
+        with (
+            mock.patch.object(pipe_ipc._kernel32, "ConnectNamedPipe", held_connect),
+            mock.patch.object(srv, "_wake_accept_loop", counted_wake),
+        ):
+            if serve_forever:
+                accept_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                accept_thread.start()
+            else:
+                srv.start_background()
+                assert srv._accept_thread is not None
+                accept_thread = srv._accept_thread
+            stopper = threading.Thread(target=srv.stop, daemon=True)
+            try:
+                # A client connects and leaves before the loop accepts it.
+                self.assertTrue(about_to_connect.acquire(timeout=5))
+                real_wake()
+                may_connect.release()
+                # The loop saw "client left" (232) and is about to listen again.
+                self.assertTrue(about_to_connect.acquire(timeout=5))
+                self.assertEqual(outcomes, [(0, pipe_ipc.ERROR_NO_DATA)])
+
+                started = time.monotonic()
+                stopper.start()
+                self.assertTrue(first_wake_done.wait(timeout=5))
+                may_connect.release()
+                stopper.join(timeout=5)
+                accept_thread.join(timeout=1)
+                elapsed = time.monotonic() - started
+                self.assertFalse(stopper.is_alive(), "stop() did not return")
+                self.assertFalse(accept_thread.is_alive(), "the accept loop outlived stop()")
+                self.assertLess(elapsed, 1.5)
+            finally:
+                # Never leave a held or listening loop behind, whatever failed above.
+                for _ in range(100):
+                    may_connect.release()
+                srv._stop_event.set()
+                real_wake()
+        self.assertFalse(self._pipe_name_exists(srv.pipe_name))
+
+    def test_stop_right_after_a_client_left_ends_the_accept_thread(self) -> None:
+        for attempt in range(20):
+            with self.subTest(attempt=attempt):
+                self._stop_right_after_a_client_left(serve_forever=False)
+
+    def test_stop_from_another_thread_ends_serve_forever(self) -> None:
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                self._stop_right_after_a_client_left(serve_forever=True)
+
+    def test_worker_start_failure_leaves_the_queued_client_to_its_worker(self) -> None:
+        # ThreadPoolExecutor.submit queues the work first and only then may fail to
+        # start a thread. The accept loop must not also close the handle or return
+        # the slot: the worker that takes the queued client does both.
+        srv = self._server(max_instances=4)
+        real_submit = srv._executor.submit
+        real_serve = srv._serve_client
+        real_close = pipe_ipc._kernel32.CloseHandle
+        queued: list[int] = []
+        closed: list[int] = []
+        served = threading.Event()
+
+        def submit_then_fail_once(fn, handle):
+            future = real_submit(fn, handle)
+            if not queued:
+                queued.append(handle)
+                raise RuntimeError("can't start new thread")
+            return future
+
+        def serve(handle: int) -> None:
+            try:
+                real_serve(handle)
+            finally:
+                served.set()
+
+        def recording_close(handle):
+            closed.append(handle)
+            return real_close(handle)
+
+        with (
+            mock.patch.object(srv._executor, "submit", submit_then_fail_once),
+            mock.patch.object(srv, "_serve_client", serve),
+            mock.patch.object(pipe_ipc._kernel32, "CloseHandle", recording_close),
+        ):
+            srv.start_background()
+            try:
+                with self.assertLogs(pipe_ipc.logger, level="ERROR") as logs:
+                    first = call_user_agent_pipe(
+                        self.prefix, self.me.sid, {"action": "ping", "id": 1}, io_timeout_seconds=10
+                    )
+                self.assertEqual(first, {"ok": True, "id": 1})
+                self.assertIn("Could not start a pipe worker", logs.records[0].getMessage())
+                self.assertTrue(served.wait(timeout=5))
+                self.assertEqual(len(queued), 1)
+                self.assertEqual(closed.count(queued[0]), 1, "the client's handle was closed twice")
+                self.assertEqual(srv._client_slots._value, 3, "a client slot was returned twice")
+
+                second = call_user_agent_pipe(
+                    self.prefix, self.me.sid, {"action": "ping", "id": 2}, io_timeout_seconds=10
+                )
+                self.assertEqual(second, {"ok": True, "id": 2})
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":
