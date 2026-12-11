@@ -199,7 +199,7 @@ class TestProxyEndToEnd(unittest.TestCase):
         )
         self.agent.start_background()
 
-        self.proxy = MultiUserProxyServer(self.cfg)
+        self.proxy = MultiUserProxyServer(self.cfg, allow_http_loopback_upstream=True)
         self.proxy.start()
         self.proxy_port = self.proxy.bound_port
 

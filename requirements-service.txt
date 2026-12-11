@@ -1,6 +1,0 @@
-# The LocalSystem HTTP proxy service runs on Python 3.11+ stdlib ONLY
-# (zero third-party runtime dependencies required when run via NSSM).
-#
-# Uncomment pywin32 ONLY if you want to register a native Windows Service
-# via win_service.py instead of using NSSM:
-# pywin32>=306

@@ -1,4 +1,4 @@
-name: CI (Windows Security & Tests)
+name: CI
 
 on:
   push:
@@ -6,10 +6,69 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  verify-windows:
+  scripts:
+    name: PowerShell scripts (5.1 and 7)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # "shell: powershell" is Windows PowerShell 5.1, the shell Install-Windows.cmd uses.
+      - name: Parse every script with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)" }
+          $failed = $false
+          Get-ChildItem -Path . -Recurse -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            Write-Host "$($_.FullName): $($errs.Count) parse error(s)"
+            if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "  $_" }; $failed = $true }
+          }
+          if ($failed) { throw "PowerShell parse errors found." }
+
+      - name: Parse every script with PowerShell 7
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem -Path . -Recurse -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            Write-Host "$($_.FullName): $($errs.Count) parse error(s)"
+            if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "  $_" }; $failed = $true }
+          }
+          if ($failed) { throw "PowerShell parse errors found." }
+
+      # Exercises the installer/uninstaller helpers (BOM-less config, access-list
+      # replacement and verification, path trust check, cache removal) in a temp folder.
+      - name: Installer helper self-test (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $py = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          & .\scripts\tests\Test-InstallHelpers.ps1 -PythonExe $py -WorkRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Helper self-test failed under Windows PowerShell 5.1." }
+
+      - name: Installer helper self-test (PowerShell 7)
+        shell: pwsh
+        run: |
+          $py = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          & ./scripts/tests/Test-InstallHelpers.ps1 -PythonExe $py -WorkRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Helper self-test failed under PowerShell 7." }
+
+  verify:
+    name: Lint, build, install, test (Python ${{ matrix.python-version }})
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
 
@@ -23,34 +82,84 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install scanners and build tools
-        run: python -m pip install --upgrade pip bandit ruff mypy build setuptools wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install bandit ruff mypy build pip-audit
+          python -m pip freeze
 
-      - name: Run Bandit SAST security scan
+      - name: Bandit (static security analysis of src)
         run: python -m bandit -r src --severity-level all --confidence-level all
 
-      - name: Run Ruff lint and security checks
+      - name: Ruff (lint, including flake8-bandit rules)
         run: python -m ruff check src tests
 
-      - name: Run Mypy static type check
+      - name: Mypy (static type check)
         env:
           MYPYPATH: src
         run: python -m mypy src/azure_ai_gatekeeper
 
-      - name: Validate PowerShell scripts AST
+      - name: pip-audit (known vulnerabilities in the locked agent dependencies)
+        run: python -m pip_audit --require-hashes --disable-pip -r requirements/agent.txt
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+      # The installer checks the configuration with the validator inside the wheel before
+      # it changes anything; this runs that check (and the other helper tests) against the
+      # wheel that was just built, with an interpreter that does not have the package installed.
+      - name: Installer helper self-test with the built wheel (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $py = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $wheel = (Get-ChildItem dist/azure_ai_gatekeeper-*.whl | Select-Object -First 1).FullName
+          & ./scripts/tests/Test-InstallHelpers.ps1 -PythonExe $py -WheelPath $wheel -WorkRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Helper self-test with the built wheel failed." }
+
+      # The next steps mirror what the installer does: an agent environment from the
+      # hash-pinned lock file, and a service environment that holds only the built wheel.
+      - name: Create agent environment from the lock file (--require-hashes)
         shell: pwsh
         run: |
-          Get-ChildItem scripts/*.ps1 | ForEach-Object {
-            $errs = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
-            if ($errs.Count -gt 0) {
-              throw "Parse error in $($_.Name): $errs"
-            }
-          }
+          python -I -m venv .ci\venv-agent
+          $py = (Resolve-Path .ci\venv-agent\Scripts\python.exe).Path
+          & $py -I -m pip --disable-pip-version-check --no-input install --require-hashes --only-binary :all: -r requirements\agent.txt
+          if ($LASTEXITCODE -ne 0) { throw "Lock file did not install with --require-hashes." }
+          $wheel = (Get-ChildItem dist\azure_ai_gatekeeper-*.whl | Select-Object -First 1).FullName
+          & $py -I -m pip --disable-pip-version-check --no-input install --no-deps --no-index $wheel
+          if ($LASTEXITCODE -ne 0) { throw "Built wheel did not install into the agent environment." }
+          & $py -I -m pip --disable-pip-version-check check
+          if ($LASTEXITCODE -ne 0) { throw "pip check reported missing or conflicting packages." }
+          & $py -I -c "import azure_ai_gatekeeper, msal, pymsalruntime, pystray, PIL; print('agent environment imports ok')"
+          if ($LASTEXITCODE -ne 0) { throw "Agent environment import check failed." }
 
-      - name: Run live Windows kernel, Named Pipe, DPAPI, and E2E tests
-        env:
-          PYTHONPATH: src
-        run: python -m unittest discover -s tests -v
+      - name: Create service environment (built wheel only, no pip, no third-party packages)
+        shell: pwsh
+        run: |
+          python -I -m venv --without-pip .ci\venv-service
+          $agent = (Resolve-Path .ci\venv-agent\Scripts\python.exe).Path
+          $svc = (Resolve-Path .ci\venv-service\Scripts\python.exe).Path
+          $wheel = (Get-ChildItem dist\azure_ai_gatekeeper-*.whl | Select-Object -First 1).FullName
+          & $agent -I -m pip --disable-pip-version-check --no-input --python $svc install --no-deps --no-index $wheel
+          if ($LASTEXITCODE -ne 0) { throw "Built wheel did not install into the service environment." }
+          $extra = @(Get-ChildItem .ci\venv-service\Lib\site-packages | Where-Object { $_.Name -notlike 'azure_ai_gatekeeper*' })
+          if ($extra.Count -gt 0) { throw "Unexpected content in the service environment: $($extra.Name -join ', ')" }
+          & $svc -I -m azure_ai_gatekeeper --version
+          if ($LASTEXITCODE -ne 0) { throw "Installed package did not start in the service environment." }
 
-      - name: Build Python wheel and sdist
-        run: python -m build --no-isolation
+      # -I keeps the checkout (and src/) off the import path, so the tests can only
+      # import the package that was installed from the wheel.
+      - name: Run the test suite against the installed wheel (service environment)
+        shell: pwsh
+        run: |
+          $svc = (Resolve-Path .ci\venv-service\Scripts\python.exe).Path
+          & $svc -I -c "import azure_ai_gatekeeper, sys; p = azure_ai_gatekeeper.__file__; print(p); sys.exit(0 if 'site-packages' in p else 1)"
+          if ($LASTEXITCODE -ne 0) { throw "Tests would not be running against the installed wheel." }
+          & $svc -I -m unittest discover -s tests -t tests -v
+          if ($LASTEXITCODE -ne 0) { throw "Test suite failed in the service environment." }
+
+      - name: Run the test suite against the installed wheel (agent environment)
+        shell: pwsh
+        run: |
+          $agent = (Resolve-Path .ci\venv-agent\Scripts\python.exe).Path
+          & $agent -I -m unittest discover -s tests -t tests -v
+          if ($LASTEXITCODE -ne 0) { throw "Test suite failed in the agent environment." }
