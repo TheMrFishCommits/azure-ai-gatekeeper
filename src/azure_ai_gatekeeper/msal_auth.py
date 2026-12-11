@@ -106,7 +106,7 @@ class MsalTokenProvider:
             import msal
         except ImportError as exc:
             raise RuntimeError(
-                "MSAL Python is not installed. Run: pip install -r requirements-agent.txt"
+                "MSAL Python is not installed. Run: pip install --require-hashes -r requirements/agent.txt"
             ) from exc
 
         self._msal = msal

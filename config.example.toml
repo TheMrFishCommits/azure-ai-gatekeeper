@@ -1,6 +1,9 @@
 # Azure AI Gatekeeper Configuration
-# Deploy to: C:\ProgramData\AzureAIGatekeeper\config.toml
-# NTFS ACL: SYSTEM (Full), Administrators (Full), Users (Read-Only)
+# Deployed by the installer to: C:\ProgramData\AzureAIGatekeeper\config.toml
+# Permissions set by the installer: owner Administrators; SYSTEM and Administrators
+# full control; Users read-only. The service, agent and CLI refuse to use this file
+# if any other account could modify or replace it.
+# Encoding: UTF-8 WITHOUT a byte-order mark (Python's TOML parser rejects one).
 #
 # Contains NO secrets: user Entra ID tokens are stored encrypted per-user
 # via Windows DPAPI in %LOCALAPPDATA%\AzureAIGatekeeper\msal_token_cache.dpapi,
@@ -8,6 +11,7 @@
 
 [proxy]
 # Shared localhost address every AI harness on the Terminal Server points to.
+# Must be "127.0.0.1" ("localhost" means the same); no other address is accepted.
 listen_host = "127.0.0.1"
 # Also listen on [::1] so Node.js/Python harnesses resolving "localhost" to IPv6 work with zero delay.
 listen_ipv6 = true
@@ -23,7 +27,26 @@ upstream_base_url = "https://your-ai-gateway.azure-api.net"
 # Network timeouts (seconds) — generous read timeout for long SSE LLM streams.
 connect_timeout_seconds = 30.0
 read_timeout_seconds = 600.0
+# Requests forwarded at the same time, for all users together. A request that
+# finds no free slot within 30 seconds is answered with 503.
 max_concurrent_requests = 256
+# Requests one Windows user may have in progress at the same time (answered with
+# 429 beyond that), so that no single user can occupy most of the slots above.
+max_requests_per_user = 16
+# Open connections the service holds in total. Beyond this, new connections are
+# closed as soon as they are accepted.
+max_connections = 512
+# Open connections one Windows user may hold at the same time. A further
+# connection is answered with 429 and closed straight away.
+max_connections_per_user = 64
+# Largest request body accepted, in MiB.
+max_request_body_mb = 64
+# Seconds a client may stay idle or take to send its request line and headers.
+client_timeout_seconds = 60.0
+# Seconds a client may take to send a complete request body.
+client_body_timeout_seconds = 300.0
+# Seconds the service waits for a user's agent to answer a token request.
+token_request_timeout_seconds = 180.0
 
 # Named Pipe prefix: each user's agent listens on \\.\pipe\<pipe_prefix>-<USER_SID>
 pipe_prefix = "AzureAIGatekeeper"
@@ -37,6 +60,9 @@ reject_system_callers = true
 retry_on_upstream_401 = true
 
 # TLS verification. Windows Root/Intermediate CAs are loaded automatically by Python.
+# Must stay true: the service refuses to start with verify_tls = false, and
+# upstream_base_url must be an https:// URL. For a private CA use ca_bundle below
+# or the Windows certificate store.
 verify_tls = true
 # Optional custom CA bundle PEM path (leave blank to use Windows certificate store):
 ca_bundle = ""

@@ -2,7 +2,11 @@
 
 Provides:
 - TCP loopback 4-tuple -> owning PID lookup via ``GetExtendedTcpTable``
-  for both IPv4 (``AF_INET``) and IPv6 (``AF_INET6``).
+  for both IPv4 (``AF_INET``) and IPv6 (``AF_INET6``), together with the
+  timestamp Windows keeps for the client's socket (the time it was bound,
+  which is the connect time unless the client bound the socket beforehand).
+- A PID-reuse check: the owning process must be alive and must have been
+  created no later than that timestamp.
 - PID -> Windows User SID, account name (``DOMAIN\\user``), Terminal Services
   Session ID, and process creation timestamp.
 - Current process SID / username lookup.
@@ -27,9 +31,13 @@ if sys.platform != "win32":
 # ---------------------------------------------------------------------------
 AF_INET = 2
 AF_INET6 = 23
-TCP_TABLE_OWNER_PID_CONNECTIONS = 4
+# The OWNER_MODULE table carries the same owner PID as OWNER_PID plus the
+# socket's bind timestamp, which the PID-reuse check needs.
+TCP_TABLE_OWNER_MODULE_CONNECTIONS = 7
+TCPIP_OWNING_MODULE_SIZE = 16
 MIB_TCP_STATE_ESTAB = 5
 
+ERROR_ACCESS_DENIED = 5
 ERROR_INSUFFICIENT_BUFFER = 122
 NO_ERROR = 0
 
@@ -46,7 +54,7 @@ WELL_KNOWN_SERVICE_SIDS = frozenset({SYSTEM_SID, LOCAL_SERVICE_SID, NETWORK_SERV
 # ---------------------------------------------------------------------------
 # Win32 structures
 # ---------------------------------------------------------------------------
-class MIB_TCPROW_OWNER_PID(ctypes.Structure):
+class MIB_TCPROW_OWNER_MODULE(ctypes.Structure):
     _fields_ = [
         ("dwState", wintypes.DWORD),
         ("dwLocalAddr", wintypes.DWORD),
@@ -54,10 +62,12 @@ class MIB_TCPROW_OWNER_PID(ctypes.Structure):
         ("dwRemoteAddr", wintypes.DWORD),
         ("dwRemotePort", wintypes.DWORD),
         ("dwOwningPid", wintypes.DWORD),
+        ("liCreateTimestamp", ctypes.c_longlong),
+        ("OwningModuleInfo", ctypes.c_ulonglong * TCPIP_OWNING_MODULE_SIZE),
     ]
 
 
-class MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+class MIB_TCP6ROW_OWNER_MODULE(ctypes.Structure):
     _fields_ = [
         ("ucLocalAddr", ctypes.c_ubyte * 16),
         ("dwLocalScopeId", wintypes.DWORD),
@@ -67,7 +77,14 @@ class MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
         ("dwRemotePort", wintypes.DWORD),
         ("dwState", wintypes.DWORD),
         ("dwOwningPid", wintypes.DWORD),
+        ("liCreateTimestamp", ctypes.c_longlong),
+        ("OwningModuleInfo", ctypes.c_ulonglong * TCPIP_OWNING_MODULE_SIZE),
     ]
+
+
+# The table is ``DWORD dwNumEntries`` followed by the rows; the rows hold 64-bit
+# members, so the first one starts at the next 8-byte boundary.
+_TCP_TABLE_ROWS_OFFSET = 8
 
 
 class SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -185,7 +202,29 @@ _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintype
 # Data types & exceptions
 # ---------------------------------------------------------------------------
 class SecurityLookupError(PermissionError):
-    """Raised when a local peer's Windows identity cannot be verified."""
+    """Raised when a local peer's Windows identity cannot be verified.
+
+    ``win32_error`` carries the Win32 error code of the failing call when there
+    is one, so callers never have to parse the message text.
+    """
+
+    def __init__(self, message: str, win32_error: int | None = None) -> None:
+        super().__init__(message)
+        self.win32_error = win32_error
+
+
+@dataclass(frozen=True)
+class TcpClientConnection:
+    """Owner PID of the client end of a loopback connection and its socket timestamp.
+
+    ``created_at`` is what the TCP table reports as ``liCreateTimestamp``: the
+    time the client's socket was bound. For an ordinary client that is the
+    moment it connected; a socket bound ahead of time reports its bind time.
+    Either way the socket cannot be older than the process that made it.
+    """
+
+    pid: int
+    created_at: int  # FILETIME (100 ns ticks since 1601), 0 if Windows did not report it
 
 
 @dataclass(frozen=True)
@@ -209,7 +248,8 @@ def get_process_identity(pid: int) -> ProcessIdentity:
 
     Fails closed (raises ``SecurityLookupError``) if the process cannot be
     opened or its token cannot be queried (for example, when a non-admin
-    process inspects another user's PID).
+    process inspects another user's PID), if it has already exited, or if its
+    creation time cannot be read (the PID-reuse check depends on it).
     """
     if pid <= 0:
         raise SecurityLookupError(f"Invalid PID: {pid}")
@@ -218,27 +258,37 @@ def get_process_identity(pid: int) -> ProcessIdentity:
     if not h_proc:
         err = ctypes.get_last_error()
         raise SecurityLookupError(
-            f"OpenProcess failed for PID {pid} (WinError {err})"
+            f"OpenProcess failed for PID {pid} (WinError {err})", win32_error=err
         )
 
     try:
-        # Capture process creation time to protect against PID reuse races.
+        # Process creation time: compared with the connection's socket timestamp by
+        # ``verify_connection_owner`` so a reused PID is never mistaken for the
+        # process that opened the connection. While this handle is open the PID
+        # cannot be reused, so everything read below describes one process.
         ft_create, ft_exit, ft_kernel, ft_user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
-        creation_time = 0
-        if _kernel32.GetProcessTimes(
+        if not _kernel32.GetProcessTimes(
             h_proc,
             ctypes.byref(ft_create),
             ctypes.byref(ft_exit),
             ctypes.byref(ft_kernel),
             ctypes.byref(ft_user),
         ):
-            creation_time = (ft_create.dwHighDateTime << 32) | ft_create.dwLowDateTime
+            err = ctypes.get_last_error()
+            raise SecurityLookupError(
+                f"GetProcessTimes failed for PID {pid} (WinError {err})", win32_error=err
+            )
+        creation_time = (ft_create.dwHighDateTime << 32) | ft_create.dwLowDateTime
+        if creation_time <= 0:
+            raise SecurityLookupError(f"No creation time available for PID {pid}")
+        if ft_exit.dwHighDateTime or ft_exit.dwLowDateTime:
+            raise SecurityLookupError(f"Process {pid} has already exited")
 
         h_token = wintypes.HANDLE()
         if not _advapi32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_token)):
             err = ctypes.get_last_error()
             raise SecurityLookupError(
-                f"OpenProcessToken failed for PID {pid} (WinError {err})"
+                f"OpenProcessToken failed for PID {pid} (WinError {err})", win32_error=err
             )
 
         try:
@@ -249,7 +299,8 @@ def get_process_identity(pid: int) -> ProcessIdentity:
             if needed.value == 0:
                 err = ctypes.get_last_error()
                 raise SecurityLookupError(
-                    f"GetTokenInformation size query failed for PID {pid} (WinError {err})"
+                    f"GetTokenInformation size query failed for PID {pid} (WinError {err})",
+                    win32_error=err,
                 )
 
             buf = ctypes.create_string_buffer(needed.value)
@@ -258,7 +309,8 @@ def get_process_identity(pid: int) -> ProcessIdentity:
             ):
                 err = ctypes.get_last_error()
                 raise SecurityLookupError(
-                    f"GetTokenInformation failed for PID {pid} (WinError {err})"
+                    f"GetTokenInformation failed for PID {pid} (WinError {err})",
+                    win32_error=err,
                 )
 
             token_user = TOKEN_USER.from_buffer(buf)
@@ -350,17 +402,17 @@ def _lookup_account_name(sid_ptr: int) -> str:
 def _get_extended_tcp_table(family: int) -> bytes:
     """Snapshot the Windows kernel TCP connection table with owning PIDs.
 
-    Calls ``GetExtendedTcpTable(..., TCP_TABLE_OWNER_PID_CONNECTIONS)`` with
+    Calls ``GetExtendedTcpTable(..., TCP_TABLE_OWNER_MODULE_CONNECTIONS)`` with
     retries because the kernel table can grow between the size query and the
     data copy under heavy concurrency.
     """
     size = wintypes.DWORD(0)
     res = _iphlpapi.GetExtendedTcpTable(
-        None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0
+        None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_MODULE_CONNECTIONS, 0
     )
     if res != ERROR_INSUFFICIENT_BUFFER and res != NO_ERROR:
         raise SecurityLookupError(
-            f"GetExtendedTcpTable size query failed (code {res})"
+            f"GetExtendedTcpTable size query failed (code {res})", win32_error=int(res)
         )
     # Allocate extra headroom because connections may be added between calls.
     for _ in range(4):
@@ -368,12 +420,14 @@ def _get_extended_tcp_table(family: int) -> bytes:
         buf = ctypes.create_string_buffer(alloc)
         size = wintypes.DWORD(alloc)
         res = _iphlpapi.GetExtendedTcpTable(
-            buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0
+            buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_MODULE_CONNECTIONS, 0
         )
         if res == NO_ERROR:
             return buf.raw[: size.value]
         if res != ERROR_INSUFFICIENT_BUFFER:
-            raise SecurityLookupError(f"GetExtendedTcpTable failed (code {res})")
+            raise SecurityLookupError(
+                f"GetExtendedTcpTable failed (code {res})", win32_error=int(res)
+            )
     raise SecurityLookupError("GetExtendedTcpTable buffer retry limit exceeded")
 
 
@@ -388,20 +442,22 @@ def _normalize_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     return ip
 
 
-def lookup_tcp_client_pid(
+def lookup_tcp_client_connection(
     client_ip: str,
     client_port: int,
     server_ip: str,
     server_port: int,
-) -> int:
-    """Find the PID that owns the client side of an established loopback TCP socket.
+) -> TcpClientConnection:
+    """Find the owner of the client side of an established loopback TCP socket.
 
     On a TCP connection ``client_ip:client_port -> server_ip:server_port``,
     Windows records two entries in the TCP table:
       1. The server's socket: Local=server, Remote=client, OwningPid=proxy_pid
       2. The client's socket: Local=client, Remote=server, OwningPid=harness_pid
 
-    We look up entry #2 where ``state == MIB_TCP_STATE_ESTAB``.
+    We look up entry #2 where ``state == MIB_TCP_STATE_ESTAB`` and return its
+    owner PID together with the timestamp Windows reports for that socket (its
+    bind time; see ``TcpClientConnection``).
     """
     c_ip = _normalize_ip(client_ip)
     s_ip = _normalize_ip(server_ip)
@@ -416,15 +472,15 @@ def lookup_tcp_client_pid(
         if len(raw) < 4:
             raise SecurityLookupError("Empty IPv4 TCP table")
         num_entries = int.from_bytes(raw[:4], "little")
-        row_size = ctypes.sizeof(MIB_TCPROW_OWNER_PID)
+        row_size = ctypes.sizeof(MIB_TCPROW_OWNER_MODULE)
         want_local = int.from_bytes(c_ip.packed, "little")
         want_remote = int.from_bytes(s_ip.packed, "little")
 
-        offset = 4
+        offset = _TCP_TABLE_ROWS_OFFSET
         for _ in range(num_entries):
             if offset + row_size > len(raw):
                 break
-            row = MIB_TCPROW_OWNER_PID.from_buffer_copy(raw, offset)
+            row = MIB_TCPROW_OWNER_MODULE.from_buffer_copy(raw, offset)
             offset += row_size
             if row.dwState != MIB_TCP_STATE_ESTAB:
                 continue
@@ -434,22 +490,24 @@ def lookup_tcp_client_pid(
                 and socket.ntohs(row.dwLocalPort & 0xFFFF) == client_port
                 and socket.ntohs(row.dwRemotePort & 0xFFFF) == server_port
             ):
-                return int(row.dwOwningPid)
+                return TcpClientConnection(
+                    pid=int(row.dwOwningPid), created_at=int(row.liCreateTimestamp)
+                )
 
     elif isinstance(c_ip, ipaddress.IPv6Address) and isinstance(s_ip, ipaddress.IPv6Address):
         raw = _get_extended_tcp_table(AF_INET6)
         if len(raw) < 4:
             raise SecurityLookupError("Empty IPv6 TCP table")
         num_entries = int.from_bytes(raw[:4], "little")
-        row_size = ctypes.sizeof(MIB_TCP6ROW_OWNER_PID)
+        row_size = ctypes.sizeof(MIB_TCP6ROW_OWNER_MODULE)
         want_local6 = c_ip.packed
         want_remote6 = s_ip.packed
 
-        offset = 4
+        offset = _TCP_TABLE_ROWS_OFFSET
         for _ in range(num_entries):
             if offset + row_size > len(raw):
                 break
-            row6 = MIB_TCP6ROW_OWNER_PID.from_buffer_copy(raw, offset)
+            row6 = MIB_TCP6ROW_OWNER_MODULE.from_buffer_copy(raw, offset)
             offset += row_size
             if row6.dwState != MIB_TCP_STATE_ESTAB:
                 continue
@@ -459,7 +517,9 @@ def lookup_tcp_client_pid(
                 and socket.ntohs(row6.dwLocalPort & 0xFFFF) == client_port
                 and socket.ntohs(row6.dwRemotePort & 0xFFFF) == server_port
             ):
-                return int(row6.dwOwningPid)
+                return TcpClientConnection(
+                    pid=int(row6.dwOwningPid), created_at=int(row6.liCreateTimestamp)
+                )
 
     raise SecurityLookupError(
         f"No established loopback TCP socket owner found for "
@@ -467,14 +527,63 @@ def lookup_tcp_client_pid(
     )
 
 
+def lookup_tcp_client_pid(
+    client_ip: str,
+    client_port: int,
+    server_ip: str,
+    server_port: int,
+) -> int:
+    """Find the PID that owns the client side of an established loopback TCP socket."""
+    return lookup_tcp_client_connection(client_ip, client_port, server_ip, server_port).pid
+
+
+def verify_connection_owner(identity: ProcessIdentity, connection: TcpClientConnection) -> None:
+    """Refuse an identity whose process cannot be the one that opened the connection.
+
+    The TCP table names the owner by PID only, and Windows reuses PIDs. The
+    table's timestamp is the time the client's socket was bound (at connect
+    time, or earlier if the client bound it first). A process can only have
+    bound a socket after the process itself started, so an owner that is
+    younger than its connection's socket is a different process that was later
+    given the same PID. Fails closed when either timestamp is missing, or when
+    the PID no longer matches.
+
+    Both timestamps are wall-clock times. If the system clock is set backward,
+    sockets bound afterwards can carry a time earlier than the start of a
+    process that has been running since before the change; such a client is
+    refused until the clock has passed its start time again.
+    """
+    if identity.pid != connection.pid:
+        raise SecurityLookupError(
+            f"Connection owner PID {connection.pid} does not match resolved PID {identity.pid}"
+        )
+    if identity.creation_time <= 0:
+        raise SecurityLookupError(f"No creation time available for PID {identity.pid}")
+    if connection.created_at <= 0:
+        raise SecurityLookupError(
+            f"Windows reported no creation time for the connection owned by PID {identity.pid}"
+        )
+    if identity.creation_time > connection.created_at:
+        raise SecurityLookupError(
+            f"PID {identity.pid} was created after the socket of the connection it is listed "
+            "as owning (the PID was reused); refusing to attribute the connection to it"
+        )
+
+
 def resolve_socket_peer_identity(sock: socket.socket) -> ProcessIdentity:
-    """Resolve the Windows user identity of the local process connected to ``sock``."""
+    """Resolve the Windows user identity of the local process connected to ``sock``.
+
+    The owner PID is read from the TCP table, the process is identified, and
+    the pair is then checked for PID reuse by ``verify_connection_owner``.
+    """
     peer = sock.getpeername()
     local = sock.getsockname()
     client_ip, client_port = peer[0], peer[1]
     server_ip, server_port = local[0], local[1]
-    pid = lookup_tcp_client_pid(client_ip, client_port, server_ip, server_port)
-    return get_process_identity(pid)
+    connection = lookup_tcp_client_connection(client_ip, client_port, server_ip, server_port)
+    identity = get_process_identity(connection.pid)
+    verify_connection_owner(identity, connection)
+    return identity
 
 
 # ---------------------------------------------------------------------------

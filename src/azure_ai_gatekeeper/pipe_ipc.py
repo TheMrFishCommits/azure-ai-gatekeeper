@@ -3,15 +3,23 @@
 Security properties enforced by the Windows kernel:
 1. Per-user pipe name: ``\\\\.\\pipe\\<prefix>-<USER_SID>``
 2. Protected SDDL DACL: ``D:P(A;;GA;;;SY)(A;;GA;;;<USER_SID>)``
-3. First instance created with ``FILE_FLAG_FIRST_PIPE_INSTANCE`` so another
-   process cannot pre-create or hijack the pipe name.
+3. First instance created with ``FILE_FLAG_FIRST_PIPE_INSTANCE`` so the agent
+   fails fast, instead of sharing the name, if another process already holds
+   it. (That process can still keep the real agent from starting; it cannot
+   obtain tokens, because of check 5.)
 4. Client (SYSTEM proxy service) opens the pipe with
    ``SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`` so the unprivileged user
    pipe server can NEVER impersonate SYSTEM.
 5. Client calls ``GetNamedPipeServerProcessId`` and verifies the pipe server
    belongs to ``expected_user_sid`` (prevents pipe-squatting attacks).
 6. Server calls ``GetNamedPipeClientProcessId`` and verifies the connecting
-   client is either ``NT AUTHORITY\\SYSTEM`` or ``own_user_sid``.
+   client is either ``NT AUTHORITY\\SYSTEM`` or ``own_user_sid``. A
+   standard-user agent cannot open the SYSTEM service's process, so that
+   client is recognised by elimination: the pipe carries the built-in access
+   list, the open was refused with access-denied, and
+   ``GetNamedPipeClientSessionId`` reports session 0.
+7. Client I/O is overlapped and bounded by a deadline, so the SYSTEM service
+   never waits indefinitely on a user's agent.
 """
 
 from __future__ import annotations
@@ -28,6 +36,7 @@ import time
 from typing import Any
 
 from .win_security import (
+    ERROR_ACCESS_DENIED,
     ProcessIdentity,
     SYSTEM_SID,
     SecurityDescriptor,
@@ -56,12 +65,18 @@ GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
 SECURITY_SQOS_PRESENT = 0x00100000
 SECURITY_ANONYMOUS = 0x00000000
+FILE_FLAG_OVERLAPPED = 0x40000000
 
 ERROR_PIPE_CONNECTED = 535
 ERROR_PIPE_BUSY = 231
 ERROR_FILE_NOT_FOUND = 2
 ERROR_BROKEN_PIPE = 109
 ERROR_NO_DATA = 232
+ERROR_IO_PENDING = 997
+
+WAIT_OBJECT_0 = 0x00000000
+
+DEFAULT_IO_TIMEOUT_SECONDS = 180.0
 
 PIPE_BUFFER_SIZE = 65536
 MAX_MESSAGE_BYTES = 512 * 1024  # 512 KiB (ample even for large JWTs)
@@ -136,11 +151,44 @@ _kernel32.GetNamedPipeServerProcessId.argtypes = [
 ]
 _kernel32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
 
-_kernel32.ProcessIdToSessionId.argtypes = [
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
+_kernel32.GetNamedPipeClientSessionId.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(wintypes.ULONG),
 ]
-_kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+_kernel32.GetNamedPipeClientSessionId.restype = wintypes.BOOL
+
+
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+_kernel32.CreateEventW.argtypes = [
+    ctypes.c_void_p,
+    wintypes.BOOL,
+    wintypes.BOOL,
+    wintypes.LPCWSTR,
+]
+_kernel32.CreateEventW.restype = wintypes.HANDLE
+
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+_kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+_kernel32.CancelIoEx.restype = wintypes.BOOL
+
+_kernel32.GetOverlappedResult.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.BOOL,
+]
+_kernel32.GetOverlappedResult.restype = wintypes.BOOL
 
 
 # ---------------------------------------------------------------------------
@@ -154,51 +202,119 @@ class PipeSecurityError(PermissionError):
     """Raised when mutual SID verification on a Named Pipe fails."""
 
 
+class PipeTimeoutError(TimeoutError):
+    """Raised when the user's agent does not answer within the allowed time."""
+
+
 def pipe_name_for_sid(prefix: str, user_sid: str) -> str:
     """Build the deterministic per-user Named Pipe path ``\\\\.\\pipe\\<prefix>-<SID>``."""
     safe_prefix = "".join(c for c in prefix if c.isalnum() or c in ("-", "_"))
     return rf"\\.\pipe\{safe_prefix}-{user_sid}"
 
 
-def _read_exact(handle: int, count: int) -> bytes:
-    """Read exactly ``count`` bytes from a synchronous Win32 Named Pipe handle."""
+def _overlapped_transfer(
+    io_func: Any,
+    handle: int,
+    buf: Any,
+    count: int,
+    deadline: float,
+) -> int:
+    """Run one ``ReadFile``/``WriteFile`` on an overlapped handle, bounded by ``deadline``.
+
+    If the deadline (a ``time.monotonic()`` value) passes first, the operation
+    is cancelled and ``PipeTimeoutError`` is raised.
+    """
+    event = _kernel32.CreateEventW(None, True, False, None)
+    if not event:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"CreateEventW failed (WinError {err})")
+    try:
+        overlapped = OVERLAPPED()
+        overlapped.hEvent = event
+        transferred = wintypes.DWORD(0)
+        if not io_func(handle, buf, count, None, ctypes.byref(overlapped)):
+            err = ctypes.get_last_error()
+            if err != ERROR_IO_PENDING:
+                raise OSError(err, f"Named pipe I/O failed (WinError {err})")
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if _kernel32.WaitForSingleObject(event, remaining_ms) != WAIT_OBJECT_0:
+                _kernel32.CancelIoEx(handle, ctypes.byref(overlapped))
+                # Wait for the cancellation to finish before the buffer and the
+                # OVERLAPPED structure go out of scope.
+                _kernel32.GetOverlappedResult(
+                    handle, ctypes.byref(overlapped), ctypes.byref(transferred), True
+                )
+                raise PipeTimeoutError("Timed out waiting for the user auth agent")
+        if not _kernel32.GetOverlappedResult(
+            handle, ctypes.byref(overlapped), ctypes.byref(transferred), False
+        ):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"Named pipe I/O failed (WinError {err})")
+        return int(transferred.value)
+    finally:
+        _kernel32.CloseHandle(event)
+
+
+def _read_exact(handle: int, count: int, deadline: float | None = None) -> bytes:
+    """Read exactly ``count`` bytes from a Win32 Named Pipe handle.
+
+    With ``deadline=None`` the handle must be synchronous and the read blocks.
+    With a deadline the handle must have been opened with ``FILE_FLAG_OVERLAPPED``.
+    """
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
         buf = ctypes.create_string_buffer(remaining)
-        read_bytes = wintypes.DWORD(0)
-        ok = _kernel32.ReadFile(
-            handle, buf, remaining, ctypes.byref(read_bytes), None
-        )
-        if not ok:
-            err = ctypes.get_last_error()
-            raise OSError(err, f"ReadFile failed (WinError {err})")
-        if read_bytes.value == 0:
+        if deadline is not None:
+            got = _overlapped_transfer(_kernel32.ReadFile, handle, buf, remaining, deadline)
+        else:
+            read_bytes = wintypes.DWORD(0)
+            ok = _kernel32.ReadFile(
+                handle, buf, remaining, ctypes.byref(read_bytes), None
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                raise OSError(err, f"ReadFile failed (WinError {err})")
+            got = int(read_bytes.value)
+        if got == 0:
             raise EOFError("Named pipe closed before message completed")
-        chunks.append(buf.raw[: read_bytes.value])
-        remaining -= read_bytes.value
+        chunks.append(buf.raw[:got])
+        remaining -= got
     return b"".join(chunks)
 
 
-def _write_all(handle: int, data: bytes) -> None:
-    """Write all bytes to a Win32 Named Pipe handle in 64 KiB chunks and flush."""
+def _write_all(handle: int, data: bytes, deadline: float | None = None) -> None:
+    """Write all bytes to a Win32 Named Pipe handle in 64 KiB chunks.
+
+    Synchronous handles (``deadline=None``) are flushed afterwards. Overlapped
+    handles are not: flushing a pipe waits for the peer without any time limit.
+    """
     view = memoryview(data)
     offset = 0
     total = len(data)
     while offset < total:
         chunk = bytes(view[offset : offset + PIPE_BUFFER_SIZE])
-        written = wintypes.DWORD(0)
-        ok = _kernel32.WriteFile(
-            handle, chunk, len(chunk), ctypes.byref(written), None
-        )
-        if not ok:
-            err = ctypes.get_last_error()
-            raise OSError(err, f"WriteFile failed (WinError {err})")
-        offset += written.value
-    _kernel32.FlushFileBuffers(handle)
+        if deadline is not None:
+            done = _overlapped_transfer(_kernel32.WriteFile, handle, chunk, len(chunk), deadline)
+            if done == 0:
+                raise OSError("Named pipe accepted no data")
+        else:
+            written = wintypes.DWORD(0)
+            ok = _kernel32.WriteFile(
+                handle, chunk, len(chunk), ctypes.byref(written), None
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                raise OSError(err, f"WriteFile failed (WinError {err})")
+            done = int(written.value)
+        offset += done
+    if deadline is None:
+        _kernel32.FlushFileBuffers(handle)
 
 
-def send_json_message(handle: int, payload: dict[str, Any]) -> None:
+def send_json_message(
+    handle: int, payload: dict[str, Any], deadline: float | None = None
+) -> None:
     """Serialize ``payload`` as a 4-byte big-endian length-prefixed UTF-8 JSON frame.
 
     Using explicit length-prefix framing over byte-mode pipes avoids the
@@ -209,20 +325,32 @@ def send_json_message(handle: int, payload: dict[str, Any]) -> None:
     if len(body) > MAX_MESSAGE_BYTES:
         raise ValueError(f"IPC message too large: {len(body)} bytes")
     frame = struct.pack(">I", len(body)) + body
-    _write_all(handle, frame)
+    _write_all(handle, frame, deadline)
 
 
-def recv_json_message(handle: int) -> dict[str, Any]:
+def recv_json_message(handle: int, deadline: float | None = None) -> dict[str, Any]:
     """Read and validate one length-prefixed JSON object frame from the pipe."""
-    header = _read_exact(handle, 4)
+    header = _read_exact(handle, 4, deadline)
     (length,) = struct.unpack(">I", header)
     if length == 0 or length > MAX_MESSAGE_BYTES:
         raise ValueError(f"Invalid IPC frame length: {length}")
-    body = _read_exact(handle, length)
+    body = _read_exact(handle, length, deadline)
     data = json.loads(body.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("IPC payload must be a JSON object")
     return data
+
+
+def get_pipe_client_session_id(handle: int) -> int | None:
+    """Return the Windows session of the client connected to a server pipe handle.
+
+    The answer comes from the pipe connection itself, so it needs no access to
+    the client process. Returns None when Windows cannot say (fail closed).
+    """
+    session = wintypes.ULONG(0xFFFFFFFF)
+    if not _kernel32.GetNamedPipeClientSessionId(handle, ctypes.byref(session)):
+        return None
+    return int(session.value)
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +361,14 @@ def call_user_agent_pipe(
     expected_user_sid: str,
     request: dict[str, Any],
     wait_timeout_ms: int = 5000,
+    io_timeout_seconds: float = DEFAULT_IO_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Send a JSON request to ``expected_user_sid``'s Named Pipe and verify server SID."""
+    """Send a JSON request to ``expected_user_sid``'s Named Pipe and verify server SID.
+
+    ``wait_timeout_ms`` bounds the wait for a free pipe instance.
+    ``io_timeout_seconds`` bounds the whole request/response exchange once
+    connected; ``PipeTimeoutError`` is raised when the agent does not answer in time.
+    """
     name = pipe_name_for_sid(prefix, expected_user_sid)
     deadline = time.monotonic() + (wait_timeout_ms / 1000.0)
     handle = INVALID_HANDLE_VALUE
@@ -246,7 +380,7 @@ def call_user_agent_pipe(
             0,
             None,
             OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS | FILE_FLAG_OVERLAPPED,
             None,
         )
         if handle != INVALID_HANDLE_VALUE:
@@ -289,8 +423,9 @@ def call_user_agent_pipe(
                 f"got {server_identity.sid} (PID {server_identity.pid})"
             )
 
-        send_json_message(handle, request)
-        return recv_json_message(handle)
+        io_deadline = time.monotonic() + max(0.0, float(io_timeout_seconds))
+        send_json_message(handle, request, io_deadline)
+        return recv_json_message(handle, io_deadline)
     finally:
         _kernel32.CloseHandle(handle)
 
@@ -314,6 +449,9 @@ class UserNamedPipeServer:
         self.identity = get_current_process_identity()
         self.pipe_name = pipe_name_for_sid(prefix, self.identity.sid)
         self.sddl = sddl_override or build_pipe_sddl(self.identity.sid)
+        # True only when the pipe carries the built-in access list, which admits
+        # nobody but SYSTEM and this user. ``_infer_system_client`` depends on it.
+        self._dacl_admits_only_system_and_owner = not sddl_override
         self._handler = handler
         self._max_instances = max_instances
         self._allowed_client_sids = frozenset({SYSTEM_SID, self.identity.sid})
@@ -431,6 +569,31 @@ class UserNamedPipeServer:
                     return
                 handle = self._create_instance(first=False)
 
+    def _infer_system_client(self, handle: int, lookup_error: SecurityLookupError) -> bool:
+        """Decide whether a client this agent cannot inspect may be treated as SYSTEM.
+
+        An unprivileged agent is refused when it tries to open the SYSTEM
+        service's process, so the service can never be identified directly.
+        It is accepted by elimination instead, and only when every step of
+        that reasoning holds:
+
+        * the pipe carries the built-in access list, so the kernel has already
+          admitted nobody except SYSTEM and this user;
+        * the lookup failed with access-denied specifically (this user's own
+          processes can be opened, so the client is not one of them);
+        * the client runs in session 0, where services live. The session is
+          read from the pipe connection (``GetNamedPipeClientSessionId``),
+          which needs no access to the client process.
+
+        Anything else (a custom access list, a different error, an unknown
+        session) is refused rather than guessed at.
+        """
+        if not self._dacl_admits_only_system_and_owner:
+            return False
+        if lookup_error.win32_error != ERROR_ACCESS_DENIED:
+            return False
+        return get_pipe_client_session_id(handle) == 0
+
     def _handle_client(self, handle: int) -> None:
         """Authenticate one connected pipe client, process one JSON request, and disconnect."""
         try:
@@ -445,18 +608,7 @@ class UserNamedPipeServer:
             try:
                 client_identity = get_process_identity(int(client_pid.value))
             except SecurityLookupError as exc:
-                # Our protected SDDL DACL is D:P(A;;GA;;;SY)(A;;GA;;;<USER_SID>),
-                # so the kernel only admits SYSTEM or this user. An unprivileged
-                # user cannot OpenProcess(SYSTEM) (WinError 5), so verify the
-                # peer is in Session 0 (Windows Services session).
-                sess = wintypes.DWORD(0xFFFFFFFF)
-                in_session_0 = bool(
-                    _kernel32.ProcessIdToSessionId(
-                        int(client_pid.value), ctypes.byref(sess)
-                    )
-                    and sess.value == 0
-                )
-                if "WinError 5" in str(exc) and in_session_0:
+                if self._infer_system_client(handle, exc):
                     client_identity = ProcessIdentity(
                         pid=int(client_pid.value),
                         sid=SYSTEM_SID,

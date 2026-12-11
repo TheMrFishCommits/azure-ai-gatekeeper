@@ -9,8 +9,9 @@ import logging
 import sys
 
 from . import __version__
-from .config import load_config
-from .pipe_ipc import PipeNotAvailableError, call_user_agent_pipe
+from .config import ConfigError, ConfigTrustError, load_trusted_config
+from .logsafe import install_log_protection
+from .pipe_ipc import PipeNotAvailableError, PipeTimeoutError, call_user_agent_pipe
 from .win_security import get_current_process_identity
 
 
@@ -20,10 +21,12 @@ def _configure_logging(level_name: str) -> None:
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    # API keys and tokens are masked in everything that reaches a log handler.
+    install_log_protection()
 
 
 def _cmd_service(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
+    cfg = load_trusted_config(args.config)
     _configure_logging(args.log_level or cfg.proxy.log_level)
     from .proxy_service import MultiUserProxyServer
 
@@ -33,7 +36,7 @@ def _cmd_service(args: argparse.Namespace) -> int:
 
 
 def _cmd_agent(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
+    cfg = load_trusted_config(args.config)
     _configure_logging(args.log_level or cfg.proxy.log_level)
     from .agent import UserSessionAgent
 
@@ -43,7 +46,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
 
 
 def _cmd_pipe_action(args: argparse.Namespace, action: str) -> int:
-    cfg = load_config(args.config)
+    cfg = load_trusted_config(args.config)
     me = get_current_process_identity()
     try:
         resp = call_user_agent_pipe(
@@ -51,20 +54,25 @@ def _cmd_pipe_action(args: argparse.Namespace, action: str) -> int:
             me.sid,
             {"action": action},
             wait_timeout_ms=cfg.proxy.pipe_wait_timeout_ms,
+            io_timeout_seconds=cfg.proxy.token_request_timeout_seconds,
         )
     except PipeNotAvailableError:
         print(
             f"Auth agent is not running for your Windows session ({me.username}).\n"
-            f"Start it with: python -m azure_ai_gatekeeper agent",
+            "It starts at sign-in. Sign out and in again, or run Check-MyProxy.cmd from the "
+            "release folder to start it now.",
             file=sys.stderr,
         )
+        return 1
+    except PipeTimeoutError:
+        print("Auth agent did not answer in time.", file=sys.stderr)
         return 1
     print(json.dumps(resp, indent=2))
     return 0 if resp.get("ok") else 1
 
 
 def _cmd_whoami(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
+    cfg = load_trusted_config(args.config)
     host = cfg.proxy.listen_host
     port = cfg.proxy.listen_port
     conn = http.client.HTTPConnection(host, port, timeout=5)
@@ -104,14 +112,20 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("whoami", help="Query /_proxy/whoami through the localhost proxy service")
 
     args = parser.parse_args(argv)
-    if args.command == "service":
-        return _cmd_service(args)
-    if args.command == "agent":
-        return _cmd_agent(args)
-    if args.command in ("status", "login", "logout"):
-        return _cmd_pipe_action(args, args.command)
-    if args.command == "whoami":
-        return _cmd_whoami(args)
+    try:
+        if args.command == "service":
+            return _cmd_service(args)
+        if args.command == "agent":
+            return _cmd_agent(args)
+        if args.command in ("status", "login", "logout"):
+            return _cmd_pipe_action(args, args.command)
+        if args.command == "whoami":
+            return _cmd_whoami(args)
+    except (ConfigError, ConfigTrustError, FileNotFoundError) as exc:
+        # Refuse to start on a configuration that is missing, untrusted or unsafe,
+        # and say why in one line (stderr is what the service log captures).
+        print(f"azure-ai-gatekeeper: configuration refused: {exc}", file=sys.stderr)
+        return 2
     return 2
 
 

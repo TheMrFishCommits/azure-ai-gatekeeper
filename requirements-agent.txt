@@ -1,9 +1,14 @@
-# Required for the per-user session auth agent:
-msal>=1.30.0
-
-# Recommended on Entra-joined / AVD / RDS Windows hosts for silent Windows SSO (WAM):
-msal[broker]>=1.30.0
-
-# Optional: Windows system tray icon (Sign In / Status / Sign Out)
-pystray>=0.19.5
-Pillow>=10.0.0
+# Dependencies of the per-user agent (MSAL, the Windows broker runtime, tray icon).
+#
+# The exact versions and SHA-256 hashes live in requirements/agent.txt, which is generated
+# from the optional dependencies in pyproject.toml:
+#
+#   pip-compile --extra agent --extra broker --extra tray --generate-hashes --strip-extras \
+#       --output-file requirements/agent.txt pyproject.toml
+#
+# Install with hash checking:
+#
+#   python -m pip install --require-hashes --only-binary :all: -r requirements-agent.txt
+#
+# The LocalSystem service needs no third-party packages.
+-r requirements/agent.txt

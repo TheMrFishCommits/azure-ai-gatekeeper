@@ -30,3 +30,6 @@ config.toml
 Thumbs.db
 .vscode/
 .idea/
+
+# CI / local verification environments
+.ci/

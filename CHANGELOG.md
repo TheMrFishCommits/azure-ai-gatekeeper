@@ -1,0 +1,117 @@
+# Changelog
+
+## 0.2.0
+
+### Security
+
+- **Caller identity.** The process that owns a connection must be no younger than the
+  connection's client socket; a process ID that was reused after the original caller
+  exited is refused, as is any caller whose creation time cannot be read.
+- **Browser-borne requests.** `Host` must name the loopback listener; web, `null` and
+  browser-extension origins are refused, as are browser requests that declare themselves
+  cross-site. These checks run before any endpoint is answered.
+- **Listener.** Exclusive bind on the IPv4 loopback address `127.0.0.1` and, when
+  `listen_ipv6` is enabled, on the IPv6 loopback address `[::1]`; no other address is
+  accepted for `listen_host`. The service refuses to start if the IPv6 loopback address
+  at the same port is held by another process.
+- **Resource limits.** Request body cap, request-framing validation, client header and
+  body deadlines, and an enforced deadline on the token request to the user's agent.
+  Connections are limited before anything is read from them: beyond the total limit a
+  new connection is closed as it is accepted, and beyond a user's own limit it is
+  answered with 429 and closed at once. Requests in progress are limited per user as
+  well as in total, so one user cannot occupy most of the shared request slots. All
+  limits are shared by the IPv4 and the IPv6 listener.
+- **Response integrity.** A request that is answered without reading its declared body
+  (health, whoami, overload) closes the connection, so the body is never parsed as a
+  further request. If the gateway's response fails or ends short after its headers were
+  passed on, the client connection is dropped; no second response is written into the
+  stream.
+- **Upstream.** `https://` only; TLS certificate verification can no longer be disabled.
+  Paths with `.` or `..` segments (in any encoding) and absolute-form request targets are
+  refused.
+- **Configuration trust.** Service, agent and command line refuse a config file, config
+  folder or CA bundle that a standard user could change or replace.
+- **Agent.** A standard-user agent cannot inspect the service's process, so it accepts
+  the service as its client only when all of these hold: the pipe carries the built-in
+  access list (SYSTEM and the user), opening the client process was refused with
+  access-denied, and Windows reports session 0 for the client of that pipe connection
+  (`GetNamedPipeClientSessionId`, which needs no access to the client process). Anything
+  else is refused. The service validates what the agent returns before using it.
+- **Logging.** Keys and tokens are masked on every log handler; request targets are logged
+  without their query string.
+
+### Installation
+
+- The installer writes the configuration without a byte-order mark, so a fresh install
+  starts under Windows PowerShell 5.1.
+- The data folder is owned by Administrators with a protected access list that is read
+  back and verified; users can read `config.toml` and nothing else.
+- Python and NSSM are resolved to absolute paths in locations standard users cannot write.
+  The service and the agent run from dedicated virtual environments in the program folder;
+  third-party packages are installed from a lock file with hashes
+  (`requirements/agent.txt`), and the service environment contains none.
+- Every input is checked before the previous installation is touched, including the
+  configuration that will be in use: a new one, or an existing one that is kept, is
+  checked with the validator inside the package wheel. A configuration the service
+  would refuse stops the installation with a message that says what to edit.
+- The data folder must be new, empty, or carry the marker file
+  (`.azure-ai-gatekeeper-data`) that the installer writes; drive roots, top-level folders,
+  Windows, Program Files, ProgramData itself, the profiles folder and user profile folders
+  are refused. The unmarked default folder of an earlier release is accepted;
+  `-AdoptExistingDataDir` accepts another unmarked folder on request. An existing data
+  folder that is not owned by SYSTEM, Administrators or TrustedInstaller is renamed to
+  `<name>.untrusted-<timestamp>` and a new folder is created instead of taking it over.
+- The health check uses the port of the configuration in use, and fails the installation
+  if the service does not answer. `-ListenPort` applies to a newly written configuration
+  only.
+- The installer records the configuration path in the program folder
+  (`config-path.txt`); `Check-MyProxy.cmd` passes it as `--config`, so it works with a
+  custom `-ProgramDataDir`.
+- Uninstall removes the service, the logon task, running agents and the program folder, and
+  reports what it kept; `-Purge` also removes configuration, logs and token caches.
+  `-Purge` deletes a data folder only if it carries the installer's marker file, has a
+  trusted owner and is not one of the refused locations; otherwise it is left in place
+  and reported.
+
+### Behaviour changes to be aware of
+
+- The service does not start with an `http://` upstream, with `verify_tls = false`, with a
+  `listen_host` other than `127.0.0.1` (or `localhost`), or with a configuration that
+  standard users can modify.
+- Configuration values must have the type shown in `config.example.toml`: a quoted number
+  or a quoted `"false"` is refused instead of being converted. A syntax error or a value
+  of the wrong type ends the command with one line, `configuration refused: ...`, and exit
+  code 2, like the other configuration refusals.
+- Clients must send a loopback `Host` header with the listening port. Browser pages and
+  extensions can no longer call the proxy.
+- New `[proxy]` settings and defaults: `max_request_body_mb = 64`,
+  `client_timeout_seconds = 60`, `client_body_timeout_seconds = 300`,
+  `max_connections_per_user = 64`, `max_connections = 512`, `max_requests_per_user = 16`.
+  `token_request_timeout_seconds` is now enforced.
+- New error responses: 400 `invalid_path`, `invalid_request_target`, `bad_request_body`;
+  403 `host_not_allowed`, `origin_not_allowed`; 408 `request_timeout`;
+  413 `request_too_large`; 429 `too_many_connections`, `too_many_requests`;
+  502 `agent_bad_token`; 504 `agent_timeout`. A connection over `max_connections` is
+  closed without a response.
+- `/_proxy/health`, `/_proxy/whoami` and the 503 overload answer close the connection
+  (`Connection: close`) when the request declared a body.
+- A response that fails after its headers were sent ends with a dropped connection
+  instead of a 502 appended to the stream.
+- The installer refuses an existing, non-empty data folder without its marker file (other
+  than the default folder), and `uninstall.ps1 -Purge` does not delete one.
+- NSSM is required; `scripts/install-service-nssm.ps1`, `requirements-service.txt` and the
+  `-SkipDependencyInstall` switch are removed. Installation requires a built wheel in
+  `dist\` and a release folder that standard users cannot write.
+
+### Tests and CI
+
+- Unit and integration tests for the service, the agent pipe and the configuration, and a
+  self-test for the installer helper functions (including the data folder checks and, when
+  given a wheel, the configuration check the installer runs before it changes anything).
+- CI builds the wheel, installs it into clean environments from the lock file, runs the
+  tests against the installed package, audits the lock file, and parse-checks every script
+  under Windows PowerShell 5.1 and PowerShell 7.
+
+## 0.1.0
+
+- Initial release.

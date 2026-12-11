@@ -1,7 +1,7 @@
 """Optional native pywin32 Windows Service wrapper.
 
 For most deployments, running ``python -m azure_ai_gatekeeper service`` under NSSM
-(via ``scripts/install-service-nssm.ps1``) is simpler because it requires zero
+(set up by ``scripts/Install-AzureAIGatekeeper.ps1``) is simpler because it requires zero
 third-party packages in the LocalSystem Python environment.
 
 If you prefer a native pywin32 service without NSSM, install ``pywin32`` and run:
@@ -22,10 +22,11 @@ try:
 except ImportError as exc:
     raise ImportError(
         "pywin32 is required only for native win32serviceutil mode. "
-        "Otherwise use NSSM with scripts/install-service-nssm.ps1."
+        "Otherwise use NSSM with scripts/Install-AzureAIGatekeeper.ps1."
     ) from exc
 
-from .config import load_config
+from .config import ConfigError, ConfigTrustError, load_trusted_config
+from .logsafe import install_log_protection
 from .proxy_service import MultiUserProxyServer
 
 
@@ -58,8 +59,14 @@ class AzureAIGatekeeperService(win32serviceutil.ServiceFramework):
             level=logging.INFO,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         )
-        cfg = load_config()
-        self._proxy = MultiUserProxyServer(cfg)
+        install_log_protection()
+        try:
+            cfg = load_trusted_config()
+            self._proxy = MultiUserProxyServer(cfg)
+        except (ConfigError, ConfigTrustError, FileNotFoundError) as exc:
+            # Missing, untrusted or unsafe configuration: say why and do not start.
+            servicemanager.LogErrorMsg(f"{self._svc_name_}: configuration refused: {exc}")
+            return
         self._proxy.start()
         win32event.WaitForSingleObject(self._stop_handle, win32event.INFINITE)
         self._proxy.stop()
