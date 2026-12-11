@@ -38,6 +38,9 @@
   access-denied, and Windows reports session 0 for the client of that pipe connection
   (`GetNamedPipeClientSessionId`, which needs no access to the client process). Anything
   else is refused. The service validates what the agent returns before using it.
+  The agent keeps a listening pipe instance at all times (the next one is created before
+  a connected one is handed to a worker), so concurrent requests wait instead of failing
+  and the pipe name is never momentarily free.
 - **Logging.** Keys and tokens are masked on every log handler; request targets are logged
   without their query string.
 

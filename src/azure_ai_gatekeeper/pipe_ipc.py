@@ -553,21 +553,30 @@ class UserNamedPipeServer:
                 _kernel32.CloseHandle(handle)
                 return
 
-            # Hand this client handle to a worker thread and immediately create
-            # a fresh listening instance so concurrent requests don't block.
+            # Create the next listening instance BEFORE handing this one to a worker.
+            # If the worker finished first, the pipe could briefly have no instance
+            # at all: its name would vanish, a waiting caller would be told the agent
+            # is not running, and the name would be free for another process to take.
             client_handle = handle
+            next_handle: int | None = None
+            try:
+                next_handle = self._create_instance(first=False)
+            except OSError as exc:
+                # Every instance is in use; the connected ones keep the name alive.
+                logger.debug("No free pipe instance yet: %s", exc)
             self._executor.submit(self._handle_client, client_handle)
 
-            if self._stop_event.is_set():
-                return
-            try:
-                handle = self._create_instance(first=False)
-            except OSError as exc:
-                logger.error("Failed creating next pipe instance: %s", exc)
-                time.sleep(0.1)
+            while next_handle is None:
                 if self._stop_event.is_set():
                     return
-                handle = self._create_instance(first=False)
+                time.sleep(0.05)
+                try:
+                    next_handle = self._create_instance(first=False)
+                except OSError as exc:
+                    logger.debug("Still no free pipe instance: %s", exc)
+            handle = next_handle
+
+        _kernel32.CloseHandle(handle)
 
     def _infer_system_client(self, handle: int, lookup_error: SecurityLookupError) -> bool:
         """Decide whether a client this agent cannot inspect may be treated as SYSTEM.
