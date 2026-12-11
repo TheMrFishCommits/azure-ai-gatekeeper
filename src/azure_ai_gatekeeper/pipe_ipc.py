@@ -515,6 +515,8 @@ class UserNamedPipeServer:
     def serve_forever(self) -> None:
         first_handle = self._create_instance(first=True)
         self._first_instance_created = True
+        # Lets stop(), called from another thread, see when this loop has gone.
+        self._accept_thread = threading.current_thread()
         self._serve_loop(first_handle)
 
     def stop(self) -> None:
@@ -526,7 +528,7 @@ class UserNamedPipeServer:
         while True:
             self._wake_accept_loop()
             thread = self._accept_thread
-            if thread is None or not thread.is_alive():
+            if thread is None or thread is threading.current_thread() or not thread.is_alive():
                 break
             thread.join(timeout=0.05)
             if not thread.is_alive() or time.monotonic() >= deadline:
@@ -560,6 +562,8 @@ class UserNamedPipeServer:
         that creating that next instance cannot fail for lack of room.
         """
         handle = initial_handle
+        connect_failures = 0
+        replacements = 0
         while not self._stop_event.is_set():
             connected = _kernel32.ConnectNamedPipe(handle, None)
             if not connected:
@@ -569,10 +573,32 @@ class UserNamedPipeServer:
                         break
                     # Typically a client that connected and left at once. Reset this
                     # instance and listen on it again; it is never closed first.
-                    logger.debug("ConnectNamedPipe failed (WinError %s)", err)
+                    connect_failures += 1
+                    if err == ERROR_NO_DATA and connect_failures < 50:
+                        logger.debug("ConnectNamedPipe failed (WinError %s)", err)
+                        _kernel32.DisconnectNamedPipe(handle)
+                        time.sleep(0.01)
+                        continue
+                    # Anything else, or the same failure over and over, is not a
+                    # client that left: say so, slow down, and replace the instance
+                    # (the new one is created before the old one is closed).
+                    replacements += 1
+                    if replacements == 1 or replacements % 50 == 0:
+                        logger.warning(
+                            "ConnectNamedPipe failed %d time(s) in a row (WinError %s)",
+                            connect_failures,
+                            err,
+                        )
+                    self._stop_event.wait(min(1.0, 0.05 * replacements))
+                    replacement = self._create_next_instance()
+                    if replacement is None:  # stopping
+                        break
                     _kernel32.DisconnectNamedPipe(handle)
-                    time.sleep(0.01)
+                    _kernel32.CloseHandle(handle)
+                    handle = replacement
                     continue
+            connect_failures = 0
+            replacements = 0
 
             if self._stop_event.is_set():
                 _kernel32.DisconnectNamedPipe(handle)
@@ -592,7 +618,14 @@ class UserNamedPipeServer:
                     break
                 try:
                     self._executor.submit(self._serve_client, handle)
-                except RuntimeError:  # executor already shut down by stop()
+                except RuntimeError as exc:
+                    if not self._stop_event.is_set():
+                        # No thread could be started, but the client is queued and a
+                        # worker that frees up will serve it and return its slot.
+                        logger.error("Could not start a pipe worker: %s", exc)
+                        handle = next_handle
+                        continue
+                    # The executor was shut down by stop(): nothing will serve it.
                     self._client_slots.release()
                     _kernel32.DisconnectNamedPipe(handle)
                     _kernel32.CloseHandle(handle)
