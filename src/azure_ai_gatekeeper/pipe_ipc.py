@@ -520,6 +520,20 @@ class UserNamedPipeServer:
     def stop(self) -> None:
         self._stop_event.set()
         # Wake the blocking ConnectNamedPipe call with a benign self-connection.
+        # Repeated until the accept loop has gone: a single attempt can arrive just
+        # before the loop starts listening again and would then be missed.
+        deadline = time.monotonic() + 3.0
+        while True:
+            self._wake_accept_loop()
+            thread = self._accept_thread
+            if thread is None or not thread.is_alive():
+                break
+            thread.join(timeout=0.05)
+            if not thread.is_alive() or time.monotonic() >= deadline:
+                break
+        self._executor.shutdown(wait=False)
+
+    def _wake_accept_loop(self) -> None:
         try:
             h = _kernel32.CreateFileW(
                 self.pipe_name,
@@ -534,9 +548,6 @@ class UserNamedPipeServer:
                 _kernel32.CloseHandle(h)
         except OSError as exc:
             logger.debug("Ignoring shutdown wake-up pipe error: %s", exc)
-        if self._accept_thread and self._accept_thread.is_alive():
-            self._accept_thread.join(timeout=3.0)
-        self._executor.shutdown(wait=False)
 
     def _serve_loop(self, initial_handle: int) -> None:
         """Accept incoming pipe clients and dispatch each to a worker thread.
