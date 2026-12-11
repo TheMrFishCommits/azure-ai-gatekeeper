@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import threading
 import unittest
+from unittest import mock
 import uuid
 
+from azure_ai_gatekeeper import pipe_ipc
 from azure_ai_gatekeeper.pipe_ipc import (
     PipeNotAvailableError,
     UserNamedPipeServer,
     call_user_agent_pipe,
 )
 from azure_ai_gatekeeper.win_security import (
+    ERROR_ACCESS_DENIED,
+    SYSTEM_SID,
+    ProcessIdentity,
     SecurityLookupError,
     get_current_process_identity,
     lookup_tcp_client_pid,
@@ -84,6 +90,61 @@ class TestPipeIPC(unittest.TestCase):
     def test_missing_pipe_raises_not_available(self) -> None:
         with self.assertRaises(PipeNotAvailableError):
             call_user_agent_pipe(self.prefix, self.me.sid, {"action": "status"}, wait_timeout_ms=200)
+
+
+class TestUninspectableClient(unittest.TestCase):
+    """A full pipe exchange in which the agent cannot open its client's process.
+
+    That is the position of a standard user's agent facing the SYSTEM service. The
+    lookup failure is simulated on the agent's worker threads only, so the client
+    side of the same exchange still verifies the server as usual.
+    """
+
+    def setUp(self) -> None:
+        self.prefix = f"AIGatekeeperTest_{uuid.uuid4().hex[:8]}"
+        self.me = get_current_process_identity()
+        if _optional_sandbox_sddl(self.me.sid) is not None:
+            self.skipTest("needs the built-in pipe access list (not usable in a Low-Integrity sandbox)")
+        self.handled: list[ProcessIdentity] = []
+        real_lookup = pipe_ipc.get_process_identity
+
+        def _denied_on_the_agent_side(pid: int) -> ProcessIdentity:
+            if threading.current_thread().name.startswith("pipe-worker"):
+                raise SecurityLookupError("OpenProcess failed", win32_error=ERROR_ACCESS_DENIED)
+            return real_lookup(pid)
+
+        patcher = mock.patch.object(pipe_ipc, "get_process_identity", _denied_on_the_agent_side)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _exchange(self, session_id: int) -> dict:
+        def handler(req, client):
+            self.handled.append(client)
+            return {"ok": True, "echo": req.get("action")}
+
+        srv = UserNamedPipeServer(self.prefix, handler)
+        with mock.patch.object(pipe_ipc, "get_pipe_client_session_id", return_value=session_id):
+            srv.start_background()
+            try:
+                return call_user_agent_pipe(
+                    self.prefix, self.me.sid, {"action": "get_token"}, io_timeout_seconds=10
+                )
+            finally:
+                srv.stop()
+
+    def test_client_outside_session_zero_never_reaches_the_handler(self) -> None:
+        with self.assertRaises((EOFError, OSError)):
+            self._exchange(session_id=3)
+        self.assertEqual(self.handled, [])
+
+    def test_client_in_session_zero_is_handled_as_system(self) -> None:
+        resp = self._exchange(session_id=0)
+        self.assertEqual(resp, {"ok": True, "echo": "get_token"})
+        self.assertEqual(len(self.handled), 1)
+        client = self.handled[0]
+        self.assertEqual(client.sid, SYSTEM_SID)
+        self.assertEqual(client.session_id, 0)
+        self.assertEqual(client.pid, os.getpid())
 
 
 if __name__ == "__main__":

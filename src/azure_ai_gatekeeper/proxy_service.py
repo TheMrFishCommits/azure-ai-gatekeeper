@@ -1225,6 +1225,11 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                         dynamic_hop.add(t)
 
         content_length = resp.getheader("Content-Length")
+        if resp.chunked:
+            # An upstream that declares both chunked encoding and a length is read as
+            # chunked. The body arrives here decoded, so the declared length does not
+            # describe it: it is dropped and the body is framed as chunked again.
+            content_length = None
         no_body = (
             self.command == "HEAD"
             or (100 <= resp.status < 200)

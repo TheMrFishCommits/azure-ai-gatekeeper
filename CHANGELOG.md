@@ -25,7 +25,8 @@
   (health, whoami, overload) closes the connection, so the body is never parsed as a
   further request. If the gateway's response fails or ends short after its headers were
   passed on, the client connection is dropped; no second response is written into the
-  stream.
+  stream. A gateway response that declares both chunked encoding and a length is passed
+  on as chunked, without the length.
 - **Upstream.** `https://` only; TLS certificate verification can no longer be disabled.
   Paths with `.` or `..` segments (in any encoding) and absolute-form request targets are
   refused.
@@ -53,11 +54,14 @@
 - Every input is checked before the previous installation is touched, including the
   configuration that will be in use: a new one, or an existing one that is kept, is
   checked with the validator inside the package wheel. A configuration the service
-  would refuse stops the installation with a message that says what to edit.
+  would refuse stops the installation with a message that says what to edit, and so does
+  `listen_port = 0` (a port chosen by Windows at every start).
 - The data folder must be new, empty, or carry the marker file
   (`.azure-ai-gatekeeper-data`) that the installer writes; drive roots, top-level folders,
   Windows, Program Files, ProgramData itself, the profiles folder and user profile folders
-  are refused. The unmarked default folder of an earlier release is accepted;
+  are refused, as are a path that contains `%` (environment variable references are not
+  expanded) and a folder that lies below a junction or link. The unmarked default folder
+  of an earlier release is accepted;
   `-AdoptExistingDataDir` accepts another unmarked folder on request. An existing data
   folder that is not owned by SYSTEM, Administrators or TrustedInstaller is renamed to
   `<name>.untrusted-<timestamp>` and a new folder is created instead of taking it over.
@@ -71,7 +75,7 @@
   reports what it kept; `-Purge` also removes configuration, logs and token caches.
   `-Purge` deletes a data folder only if it carries the installer's marker file, has a
   trusted owner and is not one of the refused locations; otherwise it is left in place
-  and reported.
+  and reported. Only the path that passed this check is listed and deleted.
 
 ### Behaviour changes to be aware of
 
@@ -98,7 +102,9 @@
 - A response that fails after its headers were sent ends with a dropped connection
   instead of a 502 appended to the stream.
 - The installer refuses an existing, non-empty data folder without its marker file (other
-  than the default folder), and `uninstall.ps1 -Purge` does not delete one.
+  than the default folder), and `uninstall.ps1 -Purge` does not delete one. Both refuse a
+  data folder path that contains `%` or that lies below a junction or link.
+- The installer refuses a configuration with `listen_port = 0`.
 - NSSM is required; `scripts/install-service-nssm.ps1`, `requirements-service.txt` and the
   `-SkipDependencyInstall` switch are removed. Installation requires a built wheel in
   `dist\` and a release folder that standard users cannot write.

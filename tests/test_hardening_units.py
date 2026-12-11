@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -582,9 +583,28 @@ class TestConfigTrust(unittest.TestCase):
         services = Path(os.environ["SYSTEMROOT"]) / "System32" / "drivers" / "etc" / "services"
         self.assertIsNone(admin_control_problem(services))
 
+    def _let_everyone_modify(self, path: Path) -> None:
+        """Make ``path`` plainly untrusted, whoever owns it.
+
+        A file created by an elevated process is owned by Administrators, so the owner
+        alone does not make a temporary file untrusted on every machine.
+        """
+        icacls = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+        subprocess.run(  # noqa: S603 - fixed system tool, test-owned temporary file
+            [str(icacls), str(path), "/grant", "*S-1-1-0:(M)", "/Q"],
+            check=True,
+            capture_output=True,
+        )
+
     def test_file_in_a_user_controlled_folder_is_not_admin_controlled(self) -> None:
+        self._let_everyone_modify(self.cfg_path)
         problem = admin_control_problem(self.cfg_path)
         self.assertIsNotNone(problem)
+        # Still refused when the owner is trusted (as it is for an elevated process, or
+        # for a reader that trusts itself): the entry for Everyone decides.
+        problem = admin_control_problem(self.cfg_path, frozenset({self.me.sid}))
+        self.assertIsNotNone(problem)
+        self.assertIn("S-1-1-0", str(problem))
 
     def test_file_only_the_reader_and_administrators_control_is_accepted_for_that_reader(
         self,
@@ -603,6 +623,7 @@ class TestConfigTrust(unittest.TestCase):
 
     def test_another_users_sid_does_not_make_the_file_trusted(self) -> None:
         # Trusting some unrelated account must not change the verdict for this file.
+        self._let_everyone_modify(self.cfg_path)
         self.assertIsNotNone(
             admin_control_problem(self.cfg_path, frozenset({"S-1-5-21-1-2-3-99999"}))
         )

@@ -282,6 +282,21 @@ try {
     Assert-True (Test-GkPathIsOrContains -Outer 'C:\A\B' -Inner 'c:\a\b\c') 'an ancestor is recognised regardless of case'
     Assert-True (-not (Test-GkPathIsOrContains -Outer 'C:\A\B' -Inner 'C:\A\Bc')) 'a name that merely starts the same is not an ancestor'
 
+    # A path with "%" is never expanded and never accepted, so the folder that is checked
+    # is always the folder that is then used.
+    $percentPath = Join-Path $env:ProgramData 'Vendor\%TEMP%\Gatekeeper Data'
+    Assert-True ((ConvertTo-GkComparablePath -Path $percentPath) -ceq $percentPath) 'an environment variable reference in a path is not expanded'
+    Assert-True ((@(Get-GkDataLocationProblems -Path $percentPath) -join ' ') -like "*contains '%'*") 'a data folder path with "%" is refused'
+    Assert-True (@(Get-GkDataLocationProblems -Path '%ProgramData%\AzureAIGatekeeper').Count -gt 0) 'a data folder given as an unexpanded variable is refused'
+    foreach ($purpose in @('Install', 'Purge')) {
+        $percentState = Get-GkDataDirectoryState -Path $percentPath -Purpose $purpose
+        Assert-True ($percentState.Problems.Count -gt 0 -and $percentState.Path -ceq $percentPath) "a path with `"%`" is refused unchanged ($purpose)"
+    }
+    $uninstallScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'uninstall.ps1'
+    $uninstallText = [System.IO.File]::ReadAllText($uninstallScript)
+    Assert-True ($uninstallText -match '\$dataDir = \$dataState\.Path' -and $uninstallText -match 'Get-GkTreeItems -Root \$dataDir' -and
+        $uninstallText -notmatch '(Get-GkTreeItems -Root|Remove-Item -LiteralPath) \$ProgramDataDir') 'uninstall.ps1 lists and deletes only the path that passed the check'
+
     Write-Host "Data folder guard: content, marker and owner"
     $trustMe = @($me)
     $guard = Join-Path $work 'guard'
@@ -339,6 +354,34 @@ try {
     Assert-True ((Get-GkDataDirectoryState -Path $guardLink -Purpose Install).Problems.Count -gt 0) 'a junction is refused as the data folder'
     Assert-True ((Get-GkDataDirectoryState -Path $guardLink -Purpose Purge -AdditionalTrustedSids $trustMe).Problems.Count -gt 0) 'a junction to a marked folder is not purged'
     [System.IO.Directory]::Delete($guardLink)
+
+    # A junction anywhere above the data folder is refused as well.
+    $deepTarget = Join-Path $guard 'deep-target'
+    $deepInner = Join-Path $deepTarget 'inner'
+    New-Item -ItemType Directory -Path $deepInner -Force | Out-Null
+    Write-GkDataMarker -Path $deepInner
+    $ancestorLink = Join-Path $guard 'ancestor-link'
+    $ancestorLinkMade = $false
+    try {
+        [void](Invoke-GkNative -FilePath $cmdExe -ArgumentList @('/c', 'mklink', '/J', $ancestorLink, $deepTarget) -What 'creating a junction')
+        $ancestorLinkMade = $true
+    } catch {
+        Write-Host "  skip  junction-above-the-data-folder checks (a junction could not be created: $($_.Exception.Message))"
+    }
+    if ($ancestorLinkMade) {
+        try {
+            $st = Get-GkDataDirectoryState -Path (Join-Path $ancestorLink 'not-there-yet') -Purpose Install
+            Assert-True ($st.Problems.Count -gt 0 -and ($st.Problems -join ' ') -like '*ancestor-link*reparse point*') 'a new data folder below a junction is refused'
+            $st = Get-GkDataDirectoryState -Path (Join-Path $ancestorLink 'inner') -Purpose Install
+            Assert-True ($st.Problems.Count -gt 0 -and ($st.Problems -join ' ') -like '*ancestor-link*reparse point*') 'an existing data folder below a junction is refused'
+            $st = Get-GkDataDirectoryState -Path (Join-Path $ancestorLink 'inner') -Purpose Purge -AdditionalTrustedSids $trustMe
+            Assert-True ($st.Problems.Count -gt 0) 'a marked folder reached through a junction is not purged'
+            $st = Get-GkDataDirectoryState -Path $deepInner -Purpose Purge -AdditionalTrustedSids $trustMe
+            Assert-True ($st.Kind -eq 'marked' -and $st.Problems.Count -eq 0) 'the same folder under its real path may be purged'
+        } finally {
+            [System.IO.Directory]::Delete($ancestorLink)
+        }
+    }
 
     # The default-location rule and the refusal inside Protect-GkDataDirectory are tested
     # against a stand-in for ProgramData: the variable is pointed at a temporary folder for
@@ -424,7 +467,8 @@ try {
             @{ Name = 'a gateway URL with embedded credentials'; Text = ($cfgText -replace 'https://gateway\.example\.net', 'https://user:pw@gateway.example.net'); Expect = 'credentials' },
             @{ Name = 'a non-loopback listen address'; Text = ($cfgText -replace 'listen_host = "127\.0\.0\.1"', 'listen_host = "0.0.0.0"'); Expect = 'listen_host' },
             @{ Name = 'a TOML syntax error'; Text = ($cfgText + "`r`n[proxy`r`n"); Expect = '' },
-            @{ Name = 'a value of the wrong type'; Text = ($cfgText -replace 'listen_port = 4100', 'listen_port = "4100"'); Expect = 'listen_port' }
+            @{ Name = 'a value of the wrong type'; Text = ($cfgText -replace 'listen_port = 4100', 'listen_port = "4100"'); Expect = 'listen_port' },
+            @{ Name = 'listen_port = 0 (a port chosen by Windows at every start)'; Text = ($cfgText -replace 'listen_port = 4100', 'listen_port = 0'); Expect = 'fixed port' }
         )
         foreach ($case in $badCases) {
             Assert-True ($case.Text -cne $cfgText) "test setup: '$($case.Name)' differs from the good configuration"
@@ -432,6 +476,8 @@ try {
             $bad = Test-GkConfigWithPackage -PythonExe $PythonExe -WheelPath $WheelPath -ConfigPath $keptFile
             Assert-True (-not $bad.Ok -and $bad.Message -and $bad.Message -like "*$($case.Expect)*") "refused before installation: $($case.Name)"
         }
+        $zeroPort = Test-GkConfigWithPackage -PythonExe $PythonExe -WheelPath $WheelPath -ConfigText ($cfgText -replace 'listen_port = 4100', 'listen_port = 0')
+        Assert-True (-not $zeroPort.Ok -and $zeroPort.Message -like '*listen_port is 0*') 'listen_port = 0 is refused in a new configuration too'
         Assert-Throws { Test-GkConfigWithPackage -PythonExe $PythonExe -WheelPath (Join-Path $work 'no-such.whl') -ConfigText $cfgText } 'a validator that cannot be loaded is an error, not an acceptance'
     } else {
         Write-Host "  skip  packaged validator checks (need -PythonExe and -WheelPath)"

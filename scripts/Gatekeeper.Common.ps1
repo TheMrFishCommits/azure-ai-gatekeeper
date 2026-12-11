@@ -416,11 +416,15 @@ function Assert-GkTrustedPath {
 # ---------------------------------------------------------------------------
 
 function ConvertTo-GkComparablePath {
-    <# Full path without a trailing backslash (drive roots keep theirs), or '' if unusable. #>
+    <#
+    Full path without a trailing backslash (drive roots keep theirs), or '' if unusable.
+    The text is taken literally: "%NAME%" is never expanded, so the result always names the
+    same folder that the file system calls would reach with the path as given.
+    #>
     param([AllowNull()][AllowEmptyString()][string]$Path)
     if (-not $Path) { return '' }
     try {
-        $full = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Path))
+        $full = [System.IO.Path]::GetFullPath($Path)
     } catch {
         return ''
     }
@@ -446,7 +450,8 @@ function Get-GkProfilesDirectory {
         $dir = ''
     }
     if (-not $dir -and $env:SystemDrive) { $dir = Join-Path $env:SystemDrive 'Users' }
-    return (ConvertTo-GkComparablePath -Path $dir)
+    # The registry value is stored with "%SystemDrive%"; make sure it is expanded.
+    return (ConvertTo-GkComparablePath -Path ([Environment]::ExpandEnvironmentVariables($dir)))
 }
 
 function Get-GkSystemLocations {
@@ -474,7 +479,7 @@ function Get-GkSystemLocations {
         $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
         foreach ($sub in @(Get-ChildItem -LiteralPath $key -ErrorAction Stop)) {
             $image = $sub.GetValue('ProfileImagePath')
-            if ($image) { $candidates += [string]$image }
+            if ($image) { $candidates += [Environment]::ExpandEnvironmentVariables([string]$image) }
         }
     } catch {
         # The profiles folder itself is on the list; its children are also caught by rule.
@@ -498,7 +503,9 @@ function Get-GkDataLocationProblems {
         Reasons why $Path must not be used as the data folder because of WHERE it is.
         An empty result means the location is acceptable. Nothing is read from the folder.
     .DESCRIPTION
-        Refused: anything that is not a full path on a drive letter; short (8.3) names,
+        Refused: a path that contains "%" (an environment variable reference would have
+        to be expanded, and the folder checked could then differ from the folder used);
+        anything that is not a full path on a drive letter; short (8.3) names,
         because they hide the real location; a drive root; a folder directly below a drive
         root; a system location (see Get-GkSystemLocations) or a folder that contains one;
         anything inside the Windows folder; a folder directly below the profiles folder;
@@ -508,6 +515,9 @@ function Get-GkDataLocationProblems {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path,
         [string]$InstallDir = ''
     )
+    if ($Path.Contains('%')) {
+        return @("'$Path' contains '%'. Environment variable references are not expanded; give the real path of the folder, without '%'.")
+    }
     if ($Path -notmatch '^[A-Za-z]:\\') {
         return @("'$Path' is not a full path on a local drive.")
     }
@@ -595,7 +605,8 @@ function Get-GkDataDirectoryState {
         -Purpose Purge    accepts 'marked' only, and only with a trusted owner. Nothing that
                           the installer did not mark is ever deleted.
         Both refuse the locations listed by Get-GkDataLocationProblems, anything that is not
-        a folder, and reparse points.
+        a folder, and reparse points - the folder itself and every existing folder above it
+        (the drive root excepted), whether or not the folder itself exists yet.
     #>
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path,
@@ -618,6 +629,21 @@ function Get-GkDataDirectoryState {
     }
     $full = ConvertTo-GkComparablePath -Path $Path
     $state.Path = $full
+    # No existing folder above the data folder may be a link: the folder would otherwise be
+    # created, re-permissioned or deleted somewhere other than where its path says.
+    $driveRoot = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    $ancestor = Split-Path -Parent $full
+    while ($ancestor -and $ancestor.TrimEnd('\') -ine $driveRoot) {
+        if (Test-Path -LiteralPath $ancestor) {
+            $isLink = $true
+            try { $isLink = Test-GkReparsePoint -Path $ancestor } catch { $isLink = $true }
+            if ($isLink) {
+                $state.Problems = @("'$full' lies below '$ancestor', which is a junction, symbolic link or other reparse point (or could not be inspected).")
+                return $state
+            }
+        }
+        $ancestor = Split-Path -Parent $ancestor
+    }
     if (-not (Test-Path -LiteralPath $full)) {
         if ($Purpose -eq 'Purge') { $state.Problems = @("'$full' does not exist.") }
         return $state
@@ -1061,7 +1087,10 @@ function Test-GkConfigWithPackage {
         Give either -ConfigPath (an existing file; a leading byte-order mark is ignored
         because the installer removes it later) or -ConfigText.
 
-        Returns an object: Ok, Message (the validator's refusal when not Ok) and
+        listen_port = 0 is refused here although the validator accepts it: it asks Windows
+        for a free port at every start, so an installed service would have no known address.
+
+        Returns an object: Ok, Message (the reason for the refusal when not Ok) and
         ListenPort (the port the service will listen on when Ok).
     #>
     param(
@@ -1102,7 +1131,16 @@ function Test-GkConfigWithPackage {
     $exit = $script:GkLastNativeExitCode
     $text = ([string]$out).Trim()
     if ($exit -eq 0 -and $text -match '^listen_port=(\d+)$') {
-        return [pscustomobject]@{ Ok = $true; Message = ''; ListenPort = [int]$Matches[1] }
+        $port = [int]$Matches[1]
+        if ($port -eq 0) {
+            return [pscustomobject]@{
+                Ok         = $false
+                Message    = ("proxy.listen_port is 0, which lets Windows pick a different free port at every start. " +
+                    "An installed service needs a fixed port: set listen_port to a number from 1 to 65535.")
+                ListenPort = 0
+            }
+        }
+        return [pscustomobject]@{ Ok = $true; Message = ''; ListenPort = $port }
     }
     if ($exit -eq 3) {
         return [pscustomobject]@{ Ok = $false; Message = $text; ListenPort = 0 }

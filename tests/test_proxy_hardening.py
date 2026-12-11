@@ -194,6 +194,23 @@ class _ProxyHarness(unittest.TestCase):
         self.assertEqual(self.pipe_calls, [], "a token was requested for a refused request")
         self.assertEqual(_RecordingGateway.received, [], "a refused request reached the gateway")
 
+    def assertCountersReturnToZero(self) -> None:
+        """Total connections, per-user connections and per-user requests are all released."""
+        limits = self.proxy._limits
+        deadline = time.monotonic() + 5.0
+        # (A slot is returned just after the connection is torn down, hence the short wait.)
+        while time.monotonic() < deadline:
+            if (
+                limits.open_connections == 0
+                and not limits._connections_by_user
+                and not limits._requests_by_user
+            ):
+                break
+            time.sleep(0.02)
+        self.assertEqual(limits.open_connections, 0)
+        self.assertEqual(limits._connections_by_user, {})
+        self.assertEqual(limits._requests_by_user, {})
+
 
 class TestRequestGates(_ProxyHarness):
     def test_well_formed_request_is_forwarded_with_the_callers_token(self) -> None:
@@ -814,6 +831,16 @@ class TestUpstreamFailureAfterHead(_ProxyHarness):
                     any("after its headers were sent" in line for line in logs.output), logs.output
                 )
 
+    def test_counters_return_to_zero_after_an_aborted_response(self) -> None:
+        for path in (b"/short-chunked", b"/short-length"):
+            with self.subTest(path=path):
+                with self.assertLogs("azure_ai_gatekeeper.proxy_service", level="WARNING") as logs:
+                    self._exchange(path)
+                self.assertTrue(
+                    any("after its headers were sent" in line for line in logs.output), logs.output
+                )
+                self.assertCountersReturnToZero()
+
     def test_http_client_sees_a_failed_response(self) -> None:
         for path in ("/short-chunked", "/short-length"):
             with self.subTest(path=path):
@@ -827,6 +854,72 @@ class TestUpstreamFailureAfterHead(_ProxyHarness):
                         resp.read()
                 finally:
                     conn.close()
+
+
+class TestClientDisconnectMidBody(_ProxyHarness):
+    def test_counters_return_to_zero_when_the_client_leaves_mid_body(self) -> None:
+        # The body timeout is the default here (far longer than this test waits), so
+        # only the disconnect itself can release the slots in time.
+        self.assertGreaterEqual(self.cfg.proxy.client_body_timeout_seconds, 30.0)
+        limits = self.proxy._limits
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        try:
+            sock.sendall(
+                b"POST /v1/x HTTP/1.1\r\n" + self._host()
+                + b"Authorization: Bearer " + TEST_API_KEY.encode() + b"\r\n"
+                + b"Content-Length: 100\r\n\r\npartial"
+            )
+            # The request is in progress and counted before the client goes away.
+            deadline = time.monotonic() + 5.0
+            while limits._requests_by_user.get(USER_SID) != 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(limits._requests_by_user.get(USER_SID), 1)
+            self.assertEqual(limits._connections_by_user.get(USER_SID), 1)
+            self.assertEqual(limits.open_connections, 1)
+        finally:
+            sock.close()
+        self.assertCountersReturnToZero()
+        self.assertNothingForwarded()
+
+
+class _ChunkedWithLengthGateway(BaseHTTPRequestHandler):
+    """Declares both chunked encoding and a (wrong) length, then sends a complete chunked body."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", "1000")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+        self.wfile.flush()
+
+
+class TestUpstreamChunkedWithLength(_ProxyHarness):
+    gateway_handler = _ChunkedWithLengthGateway
+
+    def test_response_is_forwarded_as_chunked_without_the_stale_length(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        # Twice on one connection: the response is complete, so the connection is kept.
+        for _ in range(2):
+            conn.request(
+                "POST", "/v1/x", body=b"{}", headers={"Authorization": f"Bearer {TEST_API_KEY}"}
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIsNone(resp.getheader("Content-Length"))
+            self.assertEqual(resp.getheader("Transfer-Encoding"), "chunked")
+            self.assertEqual(resp.read(), b"hello world")
+        self.assertEqual(self.proxy._limits.open_connections, 1)
 
 
 class TestListener(_ProxyHarness):

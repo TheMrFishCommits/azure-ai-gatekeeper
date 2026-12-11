@@ -29,8 +29,9 @@
     Also delete the data folder and every reachable per-user token cache. The data folder
     is deleted only if it carries the marker file the installer writes into it
     (.azure-ai-gatekeeper-data), is owned by SYSTEM, Administrators or TrustedInstaller,
-    and is not a drive root, a top-level folder, a system location or a link. Otherwise
-    it is left alone and reported.
+    and is not a drive root, a top-level folder, a system location, a link or a folder
+    reached through a link, and its path contains no "%". Otherwise it is left alone and
+    reported.
 .PARAMETER ProgramDataDir
     The data folder. Give it when the installation used a custom -ProgramDataDir.
 #>
@@ -131,17 +132,19 @@ if ($Purge) {
             $warnings += ("Data folder '$ProgramDataDir' was NOT removed: " + ($dataState.Problems -join ' ') +
                 " If it is this product's data folder, inspect it and delete it manually.")
         } else {
+            # Only the path that passed the check is listed and deleted.
+            $dataDir = $dataState.Path
             try {
                 # Refuses to descend into links; lists files before folders are removed.
-                $items = @(Get-GkTreeItems -Root $ProgramDataDir)
+                $items = @(Get-GkTreeItems -Root $dataDir)
                 [array]::Reverse($items)
                 foreach ($item in $items) {
                     Remove-Item -LiteralPath $item -Force -ErrorAction Stop
                 }
-                Remove-Item -LiteralPath $ProgramDataDir -Force -ErrorAction Stop
-                $removed += "Data folder '$ProgramDataDir' (config.toml, logs)"
+                Remove-Item -LiteralPath $dataDir -Force -ErrorAction Stop
+                $removed += "Data folder '$dataDir' (config.toml, logs)"
             } catch {
-                $warnings += "Data folder '$ProgramDataDir' could not be removed completely: $($_.Exception.Message)"
+                $warnings += "Data folder '$dataDir' could not be removed completely: $($_.Exception.Message)"
             }
         }
     }
