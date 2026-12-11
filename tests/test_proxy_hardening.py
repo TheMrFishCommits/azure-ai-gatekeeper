@@ -1010,7 +1010,9 @@ class TestLogsCarryNoSecrets(_ProxyHarness):
             answer = self._raw_exchange(
                 f"GET /v1/models?key={query_key} HTTP/9.9\r\n\r\n".encode("ascii")
             )
-            self.assertTrue(answer.startswith(b"HTTP/1.1 "))
+            # (Older Python versions answer this without a status line, so only the
+            # error code is checked.)
+            self.assertIn(b"505", answer)
             logging.getLogger("azure_ai_gatekeeper.proxy_service").debug("end of test")
 
         text = "\n".join(captured.output)
