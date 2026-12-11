@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -76,6 +77,36 @@ class TestPipeIPC(unittest.TestCase):
             self.assertEqual(sorted(results), list(range(24)))
         finally:
             srv.stop()
+
+    def test_more_callers_than_instances_all_get_an_answer(self) -> None:
+        # Every instance is busy most of the time. Callers must wait for a free one;
+        # none may be told the agent is not running.
+        for delay in (0.0, 0.003):
+            with self.subTest(delay=delay):
+                def handler(req, _client, delay=delay):
+                    if delay:
+                        time.sleep(delay)
+                    return {"ok": True, "id": req["id"]}
+
+                srv = UserNamedPipeServer(
+                    self.prefix, handler, max_instances=2, sddl_override=self.sddl
+                )
+                srv.start_background()
+                try:
+                    def _call(i: int) -> int:
+                        r = call_user_agent_pipe(
+                            self.prefix,
+                            self.me.sid,
+                            {"action": "ping", "id": i},
+                            wait_timeout_ms=30000,
+                        )
+                        return int(r["id"])
+
+                    with ThreadPoolExecutor(max_workers=16) as ex:
+                        results = list(ex.map(_call, range(200)))
+                    self.assertEqual(sorted(results), list(range(200)))
+                finally:
+                    srv.stop()
 
     def test_duplicate_first_instance_blocked(self) -> None:
         srv1 = UserNamedPipeServer(self.prefix, lambda req, c: {"ok": True})

@@ -453,7 +453,12 @@ class UserNamedPipeServer:
         # nobody but SYSTEM and this user. ``_infer_system_client`` depends on it.
         self._dacl_admits_only_system_and_owner = not sddl_override
         self._handler = handler
+        # One instance is always kept listening, so at least two are needed.
+        max_instances = max(2, min(int(max_instances), 255))
         self._max_instances = max_instances
+        # Connected clients being served. Kept below ``max_instances`` so that a
+        # listening instance can always be created before a connection is handed over.
+        self._client_slots = threading.Semaphore(max_instances - 1)
         self._allowed_client_sids = frozenset({SYSTEM_SID, self.identity.sid})
         self._stop_event = threading.Event()
         self._executor = ThreadPoolExecutor(
@@ -534,49 +539,85 @@ class UserNamedPipeServer:
         self._executor.shutdown(wait=False)
 
     def _serve_loop(self, initial_handle: int) -> None:
-        """Accept incoming pipe clients and dispatch each to a worker thread."""
+        """Accept incoming pipe clients and dispatch each to a worker thread.
+
+        The pipe must never have zero instances: its name would vanish, a caller
+        would be told the agent is not running, and the name would be free for
+        another process to take. So a connected instance is only handed to a
+        worker (which closes it) after the next listening instance exists, and
+        the number of clients being served stays below the instance limit so
+        that creating that next instance cannot fail for lack of room.
+        """
         handle = initial_handle
         while not self._stop_event.is_set():
             connected = _kernel32.ConnectNamedPipe(handle, None)
             if not connected:
                 err = ctypes.get_last_error()
                 if err != ERROR_PIPE_CONNECTED:
-                    _kernel32.CloseHandle(handle)
                     if self._stop_event.is_set():
-                        return
-                    logger.warning("ConnectNamedPipe failed (WinError %s)", err)
-                    handle = self._create_instance(first=False)
+                        break
+                    # Typically a client that connected and left at once. Reset this
+                    # instance and listen on it again; it is never closed first.
+                    logger.debug("ConnectNamedPipe failed (WinError %s)", err)
+                    _kernel32.DisconnectNamedPipe(handle)
+                    time.sleep(0.01)
                     continue
 
             if self._stop_event.is_set():
                 _kernel32.DisconnectNamedPipe(handle)
-                _kernel32.CloseHandle(handle)
-                return
+                break
 
-            # Create the next listening instance BEFORE handing this one to a worker.
-            # If the worker finished first, the pipe could briefly have no instance
-            # at all: its name would vanish, a waiting caller would be told the agent
-            # is not running, and the name would be free for another process to take.
-            client_handle = handle
-            next_handle: int | None = None
-            try:
-                next_handle = self._create_instance(first=False)
-            except OSError as exc:
-                # Every instance is in use; the connected ones keep the name alive.
-                logger.debug("No free pipe instance yet: %s", exc)
-            self._executor.submit(self._handle_client, client_handle)
-
-            while next_handle is None:
+            # Wait for room among the clients being served. Until then this client
+            # stays connected but unanswered, and further callers wait for a free
+            # instance instead of failing.
+            while not self._client_slots.acquire(timeout=0.1):
                 if self._stop_event.is_set():
-                    return
-                time.sleep(0.05)
+                    break
+            else:
+                next_handle = self._create_next_instance()
+                if next_handle is None:  # stopping
+                    self._client_slots.release()
+                    _kernel32.DisconnectNamedPipe(handle)
+                    break
                 try:
-                    next_handle = self._create_instance(first=False)
-                except OSError as exc:
-                    logger.debug("Still no free pipe instance: %s", exc)
-            handle = next_handle
+                    self._executor.submit(self._serve_client, handle)
+                except RuntimeError:  # executor already shut down by stop()
+                    self._client_slots.release()
+                    _kernel32.DisconnectNamedPipe(handle)
+                    _kernel32.CloseHandle(handle)
+                    handle = next_handle
+                    break
+                handle = next_handle
+                continue
+            _kernel32.DisconnectNamedPipe(handle)
+            break
 
         _kernel32.CloseHandle(handle)
+
+    def _create_next_instance(self) -> int | None:
+        """Create another listening instance, retrying until it works or the server stops.
+
+        The caller still holds a connected instance, which keeps the pipe name
+        in existence for as long as this takes.
+        """
+        failures = 0
+        while not self._stop_event.is_set():
+            try:
+                return self._create_instance(first=False)
+            except OSError as exc:
+                failures += 1
+                if failures == 1:
+                    logger.warning("Could not create the next pipe instance, retrying: %s", exc)
+                elif failures % 30 == 0:
+                    logger.error("Still unable to create a pipe instance: %s", exc)
+                self._stop_event.wait(min(1.0, 0.05 * failures))
+        return None
+
+    def _serve_client(self, handle: int) -> None:
+        try:
+            self._handle_client(handle)
+        finally:
+            self._client_slots.release()
 
     def _infer_system_client(self, handle: int, lookup_error: SecurityLookupError) -> bool:
         """Decide whether a client this agent cannot inspect may be treated as SYSTEM.
