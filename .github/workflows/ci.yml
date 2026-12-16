@@ -637,9 +637,10 @@ jobs:
 
           $srvAcl = Get-E2EAclSummary -Path "$work\srv"
           Assert-E2E (-not ($srvAcl.Entries -match 'S-1-5-32-545|S-1-5-11|S-1-1-0')) "$work\srv (keys, issued-token record) is not readable by users"
-          $idpArgs = '-I "{0}" --host-name {1} --port 443 --cert "{2}" --key "{3}" --tenant {4} --client-id {5} --scope "{6}" --events "{7}" --secrets "{8}"' -f `
+          # idp-control.json (administrators only) is how later steps change what the stand-in does.
+          $idpArgs = '-I "{0}" --host-name {1} --port 443 --cert "{2}" --key "{3}" --tenant {4} --client-id {5} --scope "{6}" --events "{7}" --secrets "{8}" --control "{9}"' -f `
               "$env:GK_RELEASE\tests\e2e\standin_idp.py", $env:GK_IDP_HOST, "$work\srv\idp.pem", "$work\srv\idp.key", $env:GK_TENANT,
-              $env:GK_CLIENT, $env:GK_SCOPE, "$work\srv\idp-events.jsonl", "$work\srv\idp-secrets.jsonl"
+              $env:GK_CLIENT, $env:GK_SCOPE, "$work\srv\idp-events.jsonl", "$work\srv\idp-secrets.jsonl", "$work\srv\idp-control.json"
           $idp = Start-Process -FilePath $env:GK_PYTHON -ArgumentList $idpArgs -WindowStyle Hidden -PassThru
           [System.IO.File]::WriteAllText("$work\srv\idp.pid", [string]$idp.Id)
           $listening = Wait-E2E -TimeoutSeconds 30 -Condition {
@@ -948,6 +949,174 @@ jobs:
           Assert-E2E ($g.Count -eq 1 -and $mine -contains $g[0].credentials.authorization[0].sha256) "... and it is one the stand-in issued to $env:GK_USER_ACCOUNT"
           Complete-E2EStep
 
+      # Short-lived access tokens. The agent serves the token it holds while more than
+      # auth.token_expiry_buffer_seconds (120, the installer's value) remain, and MSAL treats
+      # a cached token with less than five minutes left as expired: with 160-second tokens a
+      # token is reused for about 40 seconds and then replaced through the refresh token.
+      - name: Sign-in stand-in - an expired token is replaced through the refresh token, silently
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $lifetime = 160
+          $asUser = @{ TaskName = 'gk-e2e-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+          $clientArgs = @{ PythonExe = $env:GK_PYTHON; ClientScript = "$env:GK_RELEASE\tests\e2e\signed_client.py"; Port = [int]$env:GK_PORT; ApiKey = $env:GK_API_KEY }
+          $gatewayLog = "$work\srv\standin-requests.jsonl"
+          $idpLog = "$work\srv\idp-events.jsonl"
+          function Send-OneRequest([string]$Id, [string]$Mode = '') {
+              $r = Invoke-E2EAsUser -Id $Id -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\$Id.json" -Mode $Mode) @asUser
+              Assert-E2EEqual $r.ExitCode 0 "the client ran as $env:GK_USER ($Id)"
+              $q = Read-E2ESignedClientRequest -Path "$work\out\$Id.json"
+              $g = @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $q.request_id } | Sort-Object attempt)
+              return @{ Request = $q; Gateway = $g }
+          }
+          $agentPids = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $env:GK_USER_SID } | ForEach-Object { $_.ProcessId } | Sort-Object)
+          $servicePid = (Get-CimInstance -ClassName Win32_Service -Filter "Name='AzureAIGatekeeper'").ProcessId
+          Set-E2EStandinControl -Path "$work\srv\idp-control.json" -Settings @{ token_lifetime_seconds = $lifetime }
+
+          Write-Host "The gateway answers 401 once: the agent redeems its refresh token and gets a $lifetime-second token"
+          $one = Send-OneRequest 'expiry-1' '401-once'
+          Assert-E2EEqual $one.Request.status 200 'the client got 200'
+          Assert-E2EEqual (@($one.Gateway | ForEach-Object { $_.status }) -join ',') '401,200' '... after one 401 and one retry'
+          $t1 = $one.Gateway[-1].credentials.authorization[0]
+          $issued1 = @(Read-E2EJsonLines -Path $idpLog | Where-Object { $_.endpoint -eq 'token' -and $_.access_token_sha256 -eq $t1.sha256 })
+          Assert-E2E ($issued1.Count -eq 1 -and $issued1[0].grant_type -eq 'refresh_token' -and [int]$issued1[0].expires_in -eq $lifetime) "the retry carried a token from a refresh token grant, valid for $lifetime s"
+          Assert-E2EEqual $t1.claims.preferred_username $env:GK_USER_ACCOUNT '... issued to the user''s account'
+          Assert-E2EEqual ([int64]$t1.claims.exp - [int64]$t1.claims.iat) $lifetime '... whose exp is iat plus that lifetime'
+
+          Write-Host 'Right after: the same token, served by the agent without asking the sign-in service'
+          $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
+          $two = Send-OneRequest 'expiry-2'
+          Assert-E2EEqual $two.Request.status 200 'the client got 200'
+          Assert-E2EEqual $two.Gateway[-1].credentials.authorization[0].sha256 $t1.sha256 'the gateway received the same token'
+          Assert-E2EEqual @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore | Where-Object { $_.method -eq 'POST' }).Count 0 '... and the sign-in service was not asked'
+
+          $wait = [double]$t1.claims.exp - (Get-E2EUnixTime) + 3
+          Write-Host ("Waiting {0:N0} s, until that token has expired" -f $wait)
+          if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
+          $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
+          $three = Send-OneRequest 'expiry-3'
+          $g3 = @($three.Gateway)
+          Assert-E2EEqual $three.Request.status 200 'after the expiry, the client got 200'
+          Assert-E2EEqual (@($g3 | ForEach-Object { "attempt $($_.attempt): $($_.status)" }) -join ', ') 'attempt 1: 200' '... with one attempt: no 401 was needed for a new token'
+          $t3 = $g3[0].credentials.authorization[0]
+          Assert-E2E ($t3.sha256 -ne $t1.sha256) 'the gateway received a new token'
+          Assert-E2E ([double]$g3[0].time -gt [double]$t1.claims.exp) '... after the previous one had expired'
+          Assert-E2E ([double]$t3.claims.exp -gt [double]$g3[0].time) '... and the new one had not'
+          Assert-E2EEqual $t3.claims.preferred_username $env:GK_USER_ACCOUNT '... issued to the same account, not to the other user''s'
+          $new = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore | Where-Object { $_.method -eq 'POST' })
+          Write-Host "        sign-in service requests for it: $((@($new | ForEach-Object { "$($_.endpoint) $($_.grant_type) $($_.status)" })) -join '; ')"
+          Assert-E2E ($new.Count -eq 1 -and $new[0].grant_type -eq 'refresh_token' -and $new[0].status -eq 200 -and $new[0].access_token_sha256 -eq $t3.sha256) '... from exactly one refresh token grant (no device code, nothing the user had to do)'
+          Assert-E2E ($new.Count -eq 1 -and -not $new[0].claims) '... without a claims parameter'
+          Assert-E2E ($new.Count -eq 1 -and $new[0].username -eq $env:GK_USER_ACCOUNT) '... for the same identity'
+
+          $agentPidsAfter = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $env:GK_USER_SID } | ForEach-Object { $_.ProcessId } | Sort-Object)
+          Assert-E2EEqual ($agentPidsAfter -join ',') ($agentPids -join ',') 'the agent process is the same (not restarted)'
+          Assert-E2EEqual (Get-CimInstance -ClassName Win32_Service -Filter "Name='AzureAIGatekeeper'").ProcessId $servicePid 'the service process is the same (not restarted)'
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_SHORT_TOKEN_EXP=$($t3.claims.exp)`nGK_USER_AGENT_PIDS=$($agentPids -join ',')`nGK_SERVICE_PID=$servicePid`n")
+          Complete-E2EStep
+
+      # Entra ID answers invalid_grant for a refresh token that was revoked or has expired.
+      # The configuration is the installer's (auth.auto_interactive_login = true, and the
+      # default proxy.token_request_timeout_seconds of 180), so the agent starts a sign-in
+      # of its own; with the device code flow its code is only in the agent's log, and the
+      # stand-in never completes it. The stand-in gives that code a lifetime a little longer
+      # than the service's deadline (Entra ID: 15 minutes), so the agent is free again soon
+      # after the service has answered.
+      - name: Sign-in stand-in - a refused refresh token gets the documented answer, and 'login' restores service
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $deadline = 180
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $cli = "`"$env:GK_INSTALL_DIR\venv-agent\Scripts\python.exe`" -I -m azure_ai_gatekeeper --config `"$configPath`""
+          $asUser = @{ TaskName = 'gk-e2e-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+          $asOther = @{ TaskName = 'gk-e2e-run-other'; RunFile = 'run-other.cmd'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+          $clientArgs = @{ PythonExe = $env:GK_PYTHON; ClientScript = "$env:GK_RELEASE\tests\e2e\signed_client.py"; Port = [int]$env:GK_PORT; ApiKey = $env:GK_API_KEY }
+          $gatewayLog = "$work\srv\standin-requests.jsonl"
+          $idpLog = "$work\srv\idp-events.jsonl"
+          $control = "$work\srv\idp-control.json"
+          $configText = Read-E2ETextFile -Path $configPath
+          Assert-E2E (-not $configText.Contains('token_request_timeout_seconds')) "config.toml leaves proxy.token_request_timeout_seconds at its default ($deadline s)"
+          Assert-E2E ($configText.Contains('auto_interactive_login = true')) 'config.toml has auth.auto_interactive_login = true (the installer''s value)'
+
+          $revokedAt = Get-E2EUnixTime
+          Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt
+              hold_device_codes = $true; device_code_lifetime_seconds = ($deadline + 20) }
+          $wait = [double]$env:GK_SHORT_TOKEN_EXP - 120 - (Get-E2EUnixTime) + 3
+          if ($wait -gt 0) {
+              Write-Host ("Waiting {0:N0} s, until the agent no longer serves the token it holds" -f $wait)
+              Start-Sleep -Milliseconds ([int]($wait * 1000))
+          }
+
+          $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
+          Write-Host "A request from $env:GK_USER, whose refresh tokens the sign-in service now refuses"
+          $run = Start-E2EAsUser -Id 'refused' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused.json" -TimeoutSeconds 300) @asUser
+          Start-Sleep -Seconds 10
+          Write-Host "Meanwhile $env:GK_OTHER_USER is served as before"
+          $o = Invoke-E2EAsUser -Id 'refused-other' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused-other.json") @asOther
+          $oq = Read-E2ESignedClientRequest -Path "$work\out\refused-other.json"
+          $og = @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $oq.request_id })
+          Assert-E2E ($o.ExitCode -eq 0 -and $oq.status -eq 200) "$env:GK_OTHER_USER's request is answered 200 while $env:GK_USER's agent is busy"
+          Assert-E2E ($og.Count -eq 1 -and $og[0].credentials.authorization[0].claims.preferred_username -eq $env:GK_OTHER_ACCOUNT) "... with $env:GK_OTHER_USER's own token"
+
+          $done = Wait-E2EAsUser -Run $run -TimeoutSeconds 330
+          Assert-E2EEqual $done.ExitCode 0 "the client ran as $env:GK_USER"
+          $q = Read-E2ESignedClientRequest -Path "$work\out\refused.json"
+          Write-Host "        answer: status $($q.status), code $($q.error_code), after $($q.answered_after_seconds) s $($q.exception)"
+          Assert-E2EEqual $q.status 504 'the client got 504, the documented answer when the agent does not answer in time'
+          Assert-E2EEqual $q.error_code 'agent_timeout' '... with code agent_timeout'
+          Assert-E2E ([double]$q.answered_after_seconds -ge ($deadline - 1) -and [double]$q.answered_after_seconds -le ($deadline + 15)) "... at the service's deadline of $deadline s, not later ($($q.answered_after_seconds) s)"
+          Assert-E2EEqual @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $q.request_id }).Count 0 'nothing was forwarded to the gateway'
+
+          $new = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore)
+          $refused = @($new | Where-Object { $_.endpoint -eq 'token' -and $_.grant_type -eq 'refresh_token' -and $_.error -eq 'invalid_grant' -and $_.refused_by_control })
+          Assert-E2E ($refused.Count -ge 1 -and @($refused | Where-Object { $_.username -ne $env:GK_USER_ACCOUNT }).Count -eq 0) "the agent redeemed its refresh token and the stand-in refused it with invalid_grant ($($refused.Count) time(s))"
+          $codes = @($new | Where-Object { $_.endpoint -eq 'devicecode' })
+          Assert-E2E ($codes.Count -eq 1 -and $codes[0].held) 'the agent then started a device code sign-in (auth.auto_interactive_login), which nobody completes'
+          $userCode = ''
+          if ($codes.Count -ge 1) { $userCode = [string]$codes[0].user_code }
+          $polls = @($new | Where-Object { $_.endpoint -eq 'token' -and $userCode -and $_.user_code -eq $userCode })
+          Assert-E2E ($polls.Count -ge 1 -and @($polls | Where-Object { $_.status -eq 200 }).Count -eq 0) "... polled $($polls.Count) time(s), never answered with tokens"
+          Assert-E2EEqual @($new | Where-Object { $_.endpoint -eq 'token' -and $_.status -eq 200 }).Count 0 'no token was issued'
+          $agentLog = Read-E2ETextFile -Path "$work\out\agent-signed-$env:GK_USER.log"
+          Assert-E2E ($userCode -and $agentLog.Contains($userCode)) 'the agent logged the instructions for that sign-in (where a device code is shown)'
+          $serviceLog = Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs"
+          Assert-E2E ($serviceLog -match ('Auth agent for \S*' + [regex]::Escape($env:GK_USER) + ' did not answer within ' + $deadline + ' s')) 'the service logged that the agent did not answer in time'
+
+          Write-Host "$env:GK_USER runs 'azure-ai-gatekeeper login' and signs in again"
+          Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt
+              hold_device_codes = $false; reuse_identity = $env:GK_USER_ACCOUNT }
+          $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
+          $login = Invoke-E2EAsUser -Id 'relogin' -CommandLine "$cli login" -TimeoutSeconds 240 @asUser
+          Write-Host $login.Output
+          Assert-E2EEqual $login.ExitCode 0 "'azure-ai-gatekeeper login' succeeds"
+          $l = $null
+          try { $l = $login.Output | ConvertFrom-Json } catch { Write-Host 'login output is not JSON' }
+          Assert-E2EEqual $l.account $env:GK_USER_ACCOUNT '... for the same account'
+          Assert-E2E (-not ($login.Output -match 'eyJ')) '... and prints no token'
+          $new = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore)
+          $issued = @($new | Where-Object { $_.endpoint -eq 'token' -and $_.status -eq 200 })
+          Assert-E2E ($issued.Count -eq 1 -and $issued[0].grant_type -eq 'urn:ietf:params:oauth:grant-type:device_code' -and $issued[0].username -eq $env:GK_USER_ACCOUNT) 'the stand-in issued tokens for a new device code, to that account'
+
+          Write-Host 'Requests are served again'
+          $r = Invoke-E2EAsUser -Id 'after-relogin' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\after-relogin.json") @asUser
+          $aq = Read-E2ESignedClientRequest -Path "$work\out\after-relogin.json"
+          $ag = @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $aq.request_id })
+          Assert-E2EEqual $aq.status 200 'the client got 200'
+          Assert-E2E ($ag.Count -eq 1 -and $issued.Count -eq 1 -and $ag[0].credentials.authorization[0].sha256 -eq $issued[0].access_token_sha256) '... and the gateway received the token of that sign-in'
+          Assert-E2E ($ag.Count -eq 1 -and $ag[0].credentials.authorization[0].claims.preferred_username -eq $env:GK_USER_ACCOUNT) "... which belongs to $env:GK_USER's account"
+          $status = Invoke-E2EAsUser -Id 'status-after-relogin' -CommandLine "$cli status" @asUser
+          $s = $null
+          try { $s = $status.Output | ConvertFrom-Json } catch { Write-Host 'status output is not JSON' }
+          Assert-E2E ($s.signed_in -eq $true -and $s.account -eq $env:GK_USER_ACCOUNT) 'the agent reports the user signed in'
+          $agentPids = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $env:GK_USER_SID } | ForEach-Object { $_.ProcessId } | Sort-Object)
+          Assert-E2EEqual ($agentPids -join ',') $env:GK_USER_AGENT_PIDS 'the agent process is the same (not restarted)'
+          Assert-E2EEqual (Get-CimInstance -ClassName Win32_Service -Filter "Name='AzureAIGatekeeper'").ProcessId $env:GK_SERVICE_PID 'the service process is the same (not restarted)'
+          Set-E2EStandinControl -Path $control -Settings @{}
+          Complete-E2EStep
+
       - name: Sign-in stand-in - no token, refresh token or device code in any log, output or record
         shell: powershell
         run: |
@@ -1099,6 +1268,314 @@ jobs:
           if (Test-Path -LiteralPath $pidFile) {
               Stop-Process -Id ([int](Get-Content -LiteralPath $pidFile -Raw)) -Force -ErrorAction SilentlyContinue
           }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+  # A real desktop logon fires the logon task. The runner opens a Remote Desktop session to
+  # itself (127.0.0.2) as a throw-away standard user, so Windows runs the whole interactive
+  # logon (winlogon, userinit, Explorer) and Task Scheduler's "at logon" trigger; the job
+  # does not start the agent. Identifiers are made up; nobody signs in.
+  logon-e2e:
+    name: End-to-end logon task in a Remote Desktop session (real runner)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GK_ROOT: 'C:\Program Files\AzureAIGatekeeper-e2e'
+      GK_RELEASE: 'C:\Program Files\AzureAIGatekeeper-e2e\release'
+      GK_PYTHON: 'C:\Program Files\AzureAIGatekeeper-e2e\python\python.exe'
+      GK_HELPERS: 'C:\Program Files\AzureAIGatekeeper-e2e\release\tests\e2e\E2E.Helpers.ps1'
+      GK_WORK: 'C:\gk-e2e'
+      GK_INSTALL_DIR: 'C:\Program Files\AzureAIGatekeeper'
+      GK_DATA_DIR: 'C:\ProgramData\AzureAIGatekeeper'
+      GK_PORT: '4000'
+      GK_UPSTREAM: 'https://127.0.0.1:18443'
+      GK_TENANT: '00000000-0000-4000-8000-0000000e2e01'
+      GK_CLIENT: '00000000-0000-4000-8000-0000000e2e02'
+      GK_SCOPE: 'api://00000000-0000-4000-8000-0000000e2e03/AI.Access'
+      GK_API_KEY: 'gk-e2e-made-up-key-0123456789abcdef'
+      GK_DESK_USER: 'gk-e2e-desk'
+      GK_TASK: 'AzureAIGatekeeper-UserAgent'
+      NSSM_PACKAGE_VERSION: '2.24.101.20180116'
+      NSSM_ZIP_NAME: 'nssm-2.24-101-g897c7ad.zip'
+      NSSM_ZIP_SHA256: '99f5045fffbffb745d67fe3a065a953c4a3d9c253b868892d9b685b0ee7d07b8'
+      NSSM_EXE_SHA256: 'eee9c44c29c2be011f1f1e43bb8c3fca888cb81053022ec5a0060035de16d848'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build the wheel
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check build
+          if ($LASTEXITCODE -ne 0) { throw "Installing the build tools failed." }
+          python -m build --wheel
+          if ($LASTEXITCODE -ne 0) { throw "Building the wheel failed." }
+
+      - name: Prepare Python, NSSM and the release folder; install (README command line)
+        shell: powershell
+        run: |
+          . .\tests\e2e\E2E.Helpers.ps1
+          $prepared = Initialize-E2ERelease -Root $env:GK_ROOT -Release $env:GK_RELEASE -PythonExe $env:GK_PYTHON `
+              -NssmPackageVersion $env:NSSM_PACKAGE_VERSION -NssmZipName $env:NSSM_ZIP_NAME -NssmZipSha256 $env:NSSM_ZIP_SHA256 `
+              -NssmExeSha256 $env:NSSM_EXE_SHA256 -DownloadDir $env:RUNNER_TEMP
+          $work = $env:GK_WORK
+          $icacls = "$env:SystemRoot\System32\icacls.exe"
+          New-Item -ItemType Directory -Path $work, "$work\ctl", "$work\out", "$work\diag" | Out-Null
+          & $icacls $work /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(RX)' /Q
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work." }
+          & $icacls "$work\ctl" /grant '*S-1-5-32-545:(OI)(CI)RX' /Q
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work\ctl." }
+
+          $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$work\diag\install" -Arguments @(
+              '-UpstreamBaseUrl', $env:GK_UPSTREAM, '-TenantId', $env:GK_TENANT, '-ClientId', $env:GK_CLIENT, '-Scope', $env:GK_SCOPE,
+              '-ApiKeyHeaderMode', 'both', '-PythonExe', $env:GK_PYTHON, '-NssmSha256', $prepared.NssmSha256, '-NonInteractive')
+          Assert-E2EEqual $result.ExitCode 0 'the installer exits with 0'
+          Assert-E2E ($result.Output.Contains('Installation complete')) 'the installer reports completion'
+          $task = Get-ScheduledTask -TaskName $env:GK_TASK -ErrorAction SilentlyContinue
+          Assert-E2E $task "the logon task '$env:GK_TASK' exists"
+          if ($task) {
+              Assert-E2EEqual $task.Triggers[0].CimClass.CimClassName 'MSFT_TaskLogonTrigger' '... with an "at logon" trigger'
+              Write-Host "        task action: $($task.Actions[0].Execute) $($task.Actions[0].Arguments)"
+              $info = Get-ScheduledTaskInfo -TaskName $env:GK_TASK
+              Write-Host ("        last run before any logon: {0}, result 0x{1:X}" -f $info.LastRunTime, [int64]$info.LastTaskResult)
+          }
+          Assert-E2EEqual @(Get-E2EGatekeeperProcesses -Command agent).Count 0 'no agent runs: nobody has logged on since the installation'
+          Complete-E2EStep
+
+      - name: Remote Desktop to this runner as a new standard user (a real desktop logon)
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $user = $env:GK_DESK_USER
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          Write-Host "This step runs as $me in session $([System.Diagnostics.Process]::GetCurrentProcess().SessionId); OS $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          Write-E2ESessions -Label 'Sessions before'
+          # Task Scheduler's operational log names the process it creates for a task; it is off by default.
+          & "$env:SystemRoot\System32\wevtutil.exe" sl Microsoft-Windows-TaskScheduler/Operational /e:true
+          if ($LASTEXITCODE -ne 0) { throw 'Could not enable the Task Scheduler operational log.' }
+
+          # The password exists in this step's memory and in the runner account's credential
+          # store (for mstsc.exe), and is never printed.
+          $password = New-E2ERandomPassword
+          $sid = New-E2EStandardUser -UserName $user -Password $password -NoBatchLogonRight -Description 'End-to-end logon test (throw-away)'
+          Enable-E2ERemoteDesktop -UserName $user
+          & "$env:SystemRoot\System32\cmdkey.exe" "/generic:TERMSRV/127.0.0.2" "/user:$env:COMPUTERNAME\$user" "/pass:$password" | Out-Null
+          $stored = $LASTEXITCODE
+          $password = $null
+          Assert-E2EEqual $stored 0 'the credential for TERMSRV/127.0.0.2 is stored for mstsc.exe'
+          $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
+          Assert-E2E ($admins -notcontains $sid) "$user is not a member of Administrators"
+          $rdpUsers = @(Get-LocalGroupMember -SID 'S-1-5-32-555' | ForEach-Object { $_.SID.Value })
+          Assert-E2E ($rdpUsers -contains $sid) "$user is a member of Remote Desktop Users"
+          $listening = Wait-E2E -TimeoutSeconds 60 -Condition { @(Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue).Count -gt 0 }
+          Assert-E2E $listening 'Remote Desktop listens on port 3389'
+
+          $logonStarted = Get-Date
+          $attempts = @(
+              @{ Name = 'Network Level Authentication, saved credential'; WithoutNla = $false },
+              @{ Name = 'without Network Level Authentication, saved credential in the RDP logon'; WithoutNla = $true })
+          $session = $null
+          $n = 0
+          foreach ($attempt in $attempts) {
+              $n++
+              Write-Host "Attempt ${n}: mstsc.exe /v:127.0.0.2 - $($attempt.Name)"
+              Enable-E2ERemoteDesktop -UserName $user -WithoutNla:$attempt.WithoutNla
+              [void](Write-E2EDefaultRdpFile -UserName $user -WithoutCredSsp:$attempt.WithoutNla)
+              $mstsc = Start-Process -FilePath "$env:SystemRoot\System32\mstsc.exe" -ArgumentList '/v:127.0.0.2' -PassThru
+              $session = Wait-E2E -TimeoutSeconds 120 -IntervalMilliseconds 1000 -Condition {
+                  @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $user -and $_.State -eq 'Active' }) | Select-Object -First 1
+              }
+              if ($session) { break }
+              Write-Host "        no active session for $user after 120 s"
+              Save-E2EScreenshot -Path "$work\diag\rdp-attempt-$n.png"
+              Get-Process -Name mstsc, CredentialUIBroker, consent -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        process $($_.ProcessName) ($($_.Id)) session $($_.SessionId) window '$($_.MainWindowTitle)'" }
+              Write-E2ESessions -Label "Sessions after attempt $n"
+              Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $logonStarted } -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object {
+                  $x = [xml]$_.ToXml(); $d = @{}; foreach ($e in @($x.Event.EventData.Data)) { $d[[string]$e.Name] = [string]$e.InnerText }
+                  Write-Host "        failed logon: account $($d['TargetUserName']), type $($d['LogonType']), status $($d['Status']), sub-status $($d['SubStatus'])"
+              }
+              foreach ($log in @('Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational', 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational')) {
+                  Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $logonStarted } -ErrorAction SilentlyContinue | Select-Object -First 12 | ForEach-Object {
+                      Write-Host "        [$log $($_.Id)] $(($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(220, ($_.Message -replace '\s+', ' ').Length)))"
+                  }
+              }
+              Stop-Process -Name mstsc -Force -ErrorAction SilentlyContinue
+              foreach ($s in @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $user })) { [void](Invoke-E2ELogoff -SessionId $s.SessionId) }
+          }
+          Assert-E2E $session "a Remote Desktop session of $user is active"
+          if ($session) {
+              Write-E2ESessions -Label 'Sessions now'
+              $sessionId = [int]$session.SessionId
+              Assert-E2E ($session.WinStation -like 'RDP-Tcp*') "... on an RDP window station ($($session.WinStation)), session $sessionId"
+              $shell = Wait-E2E -TimeoutSeconds 180 -Condition {
+                  @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe' AND SessionId=$sessionId" -ErrorAction SilentlyContinue |
+                      Where-Object { (Get-E2EProcessOwnerSid -CimProcess $_) -eq $sid }) | Select-Object -First 1
+              }
+              Assert-E2E $shell "Explorer runs as $user in session $sessionId (the desktop shell userinit starts)"
+              $logons = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624; StartTime = $logonStarted } -ErrorAction SilentlyContinue | Where-Object {
+                  $x = [xml]$_.ToXml(); $d = @{}; foreach ($e in @($x.Event.EventData.Data)) { $d[[string]$e.Name] = [string]$e.InnerText }
+                  $d['TargetUserSid'] -eq $sid -and $d['LogonType'] -eq '10' })
+              Assert-E2E ($logons.Count -ge 1) "the Security log records a RemoteInteractive logon (type 10) of $user ($($logons.Count))"
+              Save-E2EScreenshot -Path "$work\diag\rdp-connected.png"
+              [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_DESK_SID=$sid`nGK_DESK_SESSION=$sessionId`nGK_LOGON_STARTED=$($logonStarted.ToString('o'))`n")
+          }
+          Complete-E2EStep
+
+      - name: The logon task started the agent in that session (checked from the administrator side)
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $sid = $env:GK_DESK_SID
+          $sessionId = [int]$env:GK_DESK_SESSION
+          $since = [datetime]::Parse($env:GK_LOGON_STARTED, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+          $pipe = "AzureAIGatekeeper-$sid"
+          $up = Wait-E2E -TimeoutSeconds 180 -IntervalMilliseconds 1000 -Condition { Test-E2EPipeExists -Name $pipe }
+          Assert-E2E $up "the agent pipe \\.\pipe\$pipe exists"
+          Start-Sleep -Seconds 3
+          $agents = @(Get-E2EGatekeeperProcesses -Command agent)
+          Assert-E2E ($agents.Count -ge 1) "an agent process runs ($($agents.Count), including the virtual environment's launcher)"
+          foreach ($a in $agents) {
+              Write-Host "        agent process $($a.ProcessId) (parent $($a.ParentProcessId)): $($a.Name), session $($a.SessionId), started $($a.CreationDate), $($a.Executable)"
+              Assert-E2EEqual $a.OwnerSid $sid "agent process $($a.ProcessId) runs as $env:GK_DESK_USER"
+              Assert-E2EEqual $a.SessionId $sessionId "agent process $($a.ProcessId) runs in the Remote Desktop session"
+              Assert-E2EEqual $a.Name 'pythonw.exe' "agent process $($a.ProcessId) is the windowless interpreter"
+              Assert-E2E ($a.CreationDate -ge $since) "agent process $($a.ProcessId) was started after the logon began"
+          }
+
+          $info = Get-ScheduledTaskInfo -TaskName $env:GK_TASK
+          Write-Host ("        task {0}: last run {1}, last result 0x{2:X}" -f $env:GK_TASK, $info.LastRunTime, [int64]$info.LastTaskResult)
+          Assert-E2E ($info.LastRunTime -ge $since.AddSeconds(-1)) 'the logon task last ran after the logon began'
+          $events = @(Get-E2ETaskSchedulerEvents -TaskPath "\$env:GK_TASK" -Since $since)
+          foreach ($e in $events) { Write-Host "        [$($e.Id) $($e.Time.ToString('HH:mm:ss'))] $($e.Message)" }
+          $byLogon = @($events | Where-Object { $_.Id -eq 119 -and $_.Message -match [regex]::Escape($env:GK_DESK_USER) })
+          Assert-E2E ($byLogon.Count -ge 1) "Task Scheduler launched the task because $env:GK_DESK_USER logged on (event 119)"
+          $byHand = @($events | Where-Object { $_.Id -eq 110 })
+          Assert-E2EEqual $byHand.Count 0 'nobody started the task by hand (no event 110)'
+          $created = @($events | Where-Object { $_.Id -eq 129 } | ForEach-Object { [int]$_.Data['ProcessID'] })
+          Write-Host "        processes Task Scheduler created for the task: $($created -join ', ')"
+          $launched = @($agents | Where-Object { $created -contains [int]$_.ProcessId })
+          Assert-E2E ($launched.Count -ge 1) 'an agent process is the process Task Scheduler created for the task (event 129)'
+          $children = @($agents | Where-Object { $created -contains [int]$_.ParentProcessId })
+          foreach ($c in $children) { Write-Host "        agent process $($c.ProcessId) is the interpreter that launcher started" }
+          Complete-E2EStep
+
+      - name: A process in that session reaches the agent through the SYSTEM service; the tray icon is there
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $sid = $env:GK_DESK_SID
+          $sessionId = [int]$env:GK_DESK_SESSION
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $cli = "`"$env:GK_INSTALL_DIR\venv-agent\Scripts\python.exe`" -I -m azure_ai_gatekeeper --config `"$configPath`""
+          & "$env:SystemRoot\System32\icacls.exe" "$work\out" /grant "*${sid}:(OI)(CI)M" /Q
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work\out." }
+          # "Run only when the user is logged on": the command runs in the user's desktop session.
+          Register-E2EInteractiveUserTask -TaskName 'gk-e2e-desk-run' -UserName $env:GK_DESK_USER -Execute "$env:SystemRoot\System32\cmd.exe" `
+              -Arguments "/d /c `"$work\ctl\run.cmd`"" -WorkingDirectory "$work\out"
+          $asDesk = @{ TaskName = 'gk-e2e-desk-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+
+          $line = Get-E2EProbeCommandLine -PythonExe $env:GK_PYTHON -ProbeScript "$env:GK_RELEASE\tests\e2e\probe_client.py" -Port ([int]$env:GK_PORT) `
+              -ApiKey $env:GK_API_KEY -OutFile "$work\out\probe-desk.json" -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR
+          $r = Invoke-E2EAsUser -Id 'probe-desk' -CommandLine $line @asDesk
+          Assert-E2EEqual $r.ExitCode 0 "the probe ran as $env:GK_DESK_USER"
+          Assert-E2EProbe -Path "$work\out\probe-desk.json" -Label 'desktop session user with the agent the logon task started' -ExpectedSid $sid `
+              -AgentRunning $true -Elevated $false -Upstream $env:GK_UPSTREAM -TenantId $env:GK_TENANT
+          if (Test-Path -LiteralPath "$work\out\probe-desk.json") {
+              $probe = Get-Content -LiteralPath "$work\out\probe-desk.json" -Raw | ConvertFrom-Json
+              Assert-E2EEqual $probe.session_id $sessionId 'the probe ran in the Remote Desktop session'
+              Assert-E2EEqual $probe.requests.whoami.json.session_id $sessionId '... and the service identified its caller in that session'
+          }
+
+          $status = Invoke-E2EAsUser -Id 'status-desk' -CommandLine "$cli status" @asDesk
+          Write-Host $status.Output
+          $s = $null
+          try { $s = $status.Output | ConvertFrom-Json } catch { Write-Host 'status output is not JSON' }
+          Assert-E2EEqual $s.sid $sid "the user's own 'status' reaches the agent, which runs as $env:GK_DESK_USER"
+          Assert-E2EEqual $s.session_id $sessionId '... in the Remote Desktop session'
+          Assert-E2EEqual $s.signed_in $false '... and nobody is signed in'
+          Assert-E2EEqual $s.error_code 'authority_unavailable' '... because the made-up tenant is not a sign-in authority'
+
+          $agentPids = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $sid } | ForEach-Object { "--pid $($_.ProcessId)" })
+          $check = Invoke-E2EAsUser -Id 'session-check' -CommandLine ('"{0}" -I "{1}" {2} --out "{3}"' -f $env:GK_PYTHON, "$env:GK_RELEASE\tests\e2e\session_check.py", ($agentPids -join ' '), "$work\out\session-check.json") @asDesk
+          Assert-E2EEqual $check.ExitCode 0 'the session check ran in the session'
+          if (Test-Path -LiteralPath "$work\out\session-check.json") {
+              $sc = Get-Content -LiteralPath "$work\out\session-check.json" -Raw | ConvertFrom-Json
+              Write-Host (Get-Content -LiteralPath "$work\out\session-check.json" -Raw)
+              Assert-E2EEqual $sc.session_id $sessionId 'it ran in the Remote Desktop session'
+              Assert-E2E $sc.taskbar 'that session has a taskbar (Explorer is its shell)'
+              Assert-E2E (@($sc.tray_windows).Count -ge 1) 'the agent created the window of its tray icon (pystray)'
+              Assert-E2E $sc.tray_icon_known 'the notification area has the agent''s icon'
+          }
+          Save-E2EScreenshot -Path "$work\diag\rdp-with-agent.png"
+          Complete-E2EStep
+
+      - name: Log off - the session ends and the agent with it
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $sid = $env:GK_DESK_SID
+          $sessionId = [int]$env:GK_DESK_SESSION
+          Assert-E2E (Invoke-E2ELogoff -SessionId $sessionId) "session $sessionId is logged off"
+          $gone = Wait-E2E -TimeoutSeconds 90 -IntervalMilliseconds 1000 -Condition { -not (Get-E2EWtsSessions | Where-Object { $_.SessionId -eq $sessionId -and $_.UserName }) }
+          Assert-E2E $gone '... and is gone'
+          Assert-E2E (Wait-E2E -TimeoutSeconds 60 -Condition { @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $sid }).Count -eq 0 }) 'the agent process ended with it'
+          Assert-E2E (-not (Test-E2EPipeExists -Name "AzureAIGatekeeper-$sid")) 'the agent pipe is gone'
+          Write-E2ESessions -Label 'Sessions after logoff'
+          Complete-E2EStep
+
+      - name: Collect diagnostics
+        if: failure()
+        shell: powershell
+        run: |
+          . .\tests\e2e\E2E.Helpers.ps1
+          $work = $env:GK_WORK
+          Save-E2EScreenshot -Path "$work\diag\at-failure.png"
+          Write-E2ESessions -Label 'Sessions'
+          Copy-E2EDiagnostics -Destination "$work\diag\at-failure" -DataDir $env:GK_DATA_DIR -OutDir "$work\out" -ControlDir "$work\ctl"
+          Write-Host '----- agent processes -----'
+          Get-E2EGatekeeperProcesses -Command agent | Format-List | Out-String | Write-Host
+          Write-Host '----- tasks -----'
+          Get-ScheduledTask -TaskName 'gk-e2e-*', 'AzureAIGatekeeper-*' -ErrorAction SilentlyContinue | ForEach-Object {
+              $info = $_ | Get-ScheduledTaskInfo
+              Write-Host ("{0}: {1}, last run {2}, last result 0x{3:X}" -f $_.TaskName, $_.State, $info.LastRunTime, [int64]$info.LastTaskResult)
+          }
+          Write-Host '----- service log -----'
+          if (Test-Path -LiteralPath "$env:GK_DATA_DIR\logs") { Write-Host (Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs") }
+          $global:LASTEXITCODE = 0
+
+      # Screenshots of the runner's desktop (a password prompt would show dots), installer
+      # output, probe results and service logs. Identifiers are made up.
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logon-e2e-diagnostics
+          path: C:\gk-e2e\diag
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Log off and remove the test account, its credential and task; switch Remote Desktop off
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          . .\tests\e2e\E2E.Helpers.ps1
+          try {
+              foreach ($s in @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $env:GK_DESK_USER })) { [void](Invoke-E2ELogoff -SessionId $s.SessionId) }
+          } catch { Write-Host "Logoff: $($_.Exception.Message)" }
+          Stop-Process -Name mstsc -Force -ErrorAction SilentlyContinue
+          & "$env:SystemRoot\System32\cmdkey.exe" "/delete:TERMSRV/127.0.0.2" | Out-Null
+          if (Get-ScheduledTask -TaskName 'gk-e2e-desk-run' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'gk-e2e-desk-run' -Confirm:$false }
+          if (Get-LocalUser -Name $env:GK_DESK_USER -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $env:GK_DESK_USER }
+          Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 1 -Type DWord -ErrorAction SilentlyContinue
           $global:LASTEXITCODE = 0
           exit 0
 

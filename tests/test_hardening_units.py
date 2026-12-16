@@ -27,6 +27,7 @@ from azure_ai_gatekeeper import config as config_mod
 from azure_ai_gatekeeper import pipe_ipc
 from azure_ai_gatekeeper.config import (
     AppConfig,
+    AuthConfig,
     ConfigError,
     ConfigTrustError,
     ProxyConfig,
@@ -793,6 +794,53 @@ class TestConfigTrust(unittest.TestCase):
             load_trusted_config()
         # The first call is the discovery step; it must not look in the working directory.
         self.assertIs(calls[0], False)
+
+
+class TestAgentTraySetting(unittest.TestCase):
+    """``auth.enable_tray`` decides whether the agent shows a tray icon; ``--no-tray`` overrides it."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg_path = Path(tmp.name) / "config.toml"
+
+    def _use_tray_passed(self, enable_tray: str, *extra: str) -> object:
+        self.cfg_path.write_text(
+            f'[proxy]\nupstream_base_url = "{HTTPS_UPSTREAM}"\n'
+            f'[auth]\nclient_id = "c"\nscopes = ["api://x/.default"]\nenable_tray = {enable_tray}\n',
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(config_mod, "config_trust_problem", return_value=None),
+            mock.patch("azure_ai_gatekeeper.agent.UserSessionAgent") as agent_cls,
+            mock.patch.object(cli, "_configure_logging"),
+        ):
+            rc = cli.main(["--config", str(self.cfg_path), "agent", *extra])
+        self.assertEqual(rc, 0)
+        return agent_cls.return_value.run_forever.call_args.kwargs["use_tray"]
+
+    def test_without_no_tray_the_configuration_decides(self) -> None:
+        self.assertIsNone(self._use_tray_passed("false"))
+        self.assertIsNone(self._use_tray_passed("true"))
+
+    def test_no_tray_turns_the_tray_off(self) -> None:
+        self.assertIs(self._use_tray_passed("true", "--no-tray"), False)
+
+    def test_agent_without_tray_in_its_configuration_does_not_start_one(self) -> None:
+        from azure_ai_gatekeeper.agent import UserSessionAgent
+
+        cfg = AppConfig(auth=AuthConfig(enable_tray=False))
+        agent = UserSessionAgent.__new__(UserSessionAgent)
+        agent.cfg = cfg
+        agent._stop_event = threading.Event()
+        agent._stop_event.set()
+        with (
+            mock.patch.object(UserSessionAgent, "start_background"),
+            mock.patch.object(UserSessionAgent, "stop"),
+            mock.patch.object(UserSessionAgent, "_try_run_tray") as tray,
+        ):
+            agent.run_forever(use_tray=None)
+        tray.assert_not_called()
 
 
 if __name__ == "__main__":

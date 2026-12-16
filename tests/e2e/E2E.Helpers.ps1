@@ -216,12 +216,14 @@ namespace GkE2E
 function New-E2EStandardUser {
     <#
     Creates a local account that is a member of Users and of nothing else, lets it log on
-    as a batch job, and returns its SID. The password is used and not stored or printed.
+    as a batch job (unless -NoBatchLogonRight), and returns its SID. The password is used
+    and not stored or printed.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$UserName,
         [Parameter(Mandatory = $true)][string]$Password,
-        [string]$Description = 'End-to-end install test (throw-away)'
+        [string]$Description = 'End-to-end install test (throw-away)',
+        [switch]$NoBatchLogonRight
     )
     $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
     $user = New-LocalUser -Name $UserName -Password $secure -PasswordNeverExpires -AccountNeverExpires `
@@ -231,7 +233,7 @@ function New-E2EStandardUser {
     if ($members -notcontains $sid) {
         Add-LocalGroupMember -SID $script:E2ESidUsers -Member $UserName -ErrorAction Stop
     }
-    Grant-E2ELogonAsBatchJob -Sid $sid
+    if (-not $NoBatchLogonRight) { Grant-E2ELogonAsBatchJob -Sid $sid }
     return $sid
 }
 
@@ -297,6 +299,30 @@ function Register-E2EUserTask {
         # The message of the original error is passed on; the parameters are not.
         throw "Registering task '$TaskName' for '$UserName' failed: $($_.Exception.Message)"
     }
+}
+
+function Register-E2EInteractiveUserTask {
+    <#
+    Registers a task that runs one command line as a given local account in that account's
+    interactive session ("run only when the user is logged on"): no password is stored,
+    and the task runs only while the account is logged on, in its desktop session. The task
+    has no trigger; it is started with Start-ScheduledTask.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [Parameter(Mandatory = $true)][string]$Execute,
+        [string]$Arguments = '',
+        [string]$WorkingDirectory = ''
+    )
+    $actionArgs = @{ Execute = $Execute }
+    if ($Arguments) { $actionArgs['Argument'] = $Arguments }
+    if ($WorkingDirectory) { $actionArgs['WorkingDirectory'] = $WorkingDirectory }
+    $action = New-ScheduledTaskAction @actionArgs
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$UserName" -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
 }
 
 function Start-E2EAsUser {
@@ -383,12 +409,14 @@ function Get-E2EGatekeeperProcesses {
         $cl = [string]$p.CommandLine
         if ($cl -match '-m\s+azure_ai_gatekeeper(\s|$)' -and $cl -match "\s$Command(\s|$)") {
             $result += [pscustomobject]@{
-                ProcessId   = $p.ProcessId
-                Name        = $p.Name
-                SessionId   = $p.SessionId
-                OwnerSid    = (Get-E2EProcessOwnerSid -CimProcess $p)
-                Executable  = $p.ExecutablePath
-                CommandLine = $cl
+                ProcessId       = $p.ProcessId
+                ParentProcessId = $p.ParentProcessId
+                Name            = $p.Name
+                SessionId       = $p.SessionId
+                OwnerSid        = (Get-E2EProcessOwnerSid -CimProcess $p)
+                Executable      = $p.ExecutablePath
+                CreationDate    = $p.CreationDate
+                CommandLine     = $cl
             }
         }
     }
@@ -554,6 +582,223 @@ function Remove-E2EHostsEntries {
     $kept = @([System.IO.File]::ReadAllLines($script:E2EHostsFile) | Where-Object { -not $_.EndsWith($script:E2EHostsTag) })
     [System.IO.File]::WriteAllLines($script:E2EHostsFile, [string[]]$kept, [System.Text.Encoding]::ASCII)
     & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+}
+
+function Set-E2EStandinControl {
+    <#
+    Writes the control file of the stand-in sign-in service (tests\e2e\standin_idp.py,
+    --control): it applies from the stand-in's next request on. The file is replaced in
+    one operation, so the stand-in never reads half of it.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][hashtable]$Settings)
+    $json = $Settings | ConvertTo-Json -Compress
+    $tmp = "$Path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [System.IO.File]::Replace($tmp, $Path, $null)
+    } else {
+        [System.IO.File]::Move($tmp, $Path)
+    }
+    Write-Host "        stand-in sign-in service now: $json"
+}
+
+# ---------------------------------------------------------------------------
+# A real desktop logon: Remote Desktop from this machine to itself
+# ---------------------------------------------------------------------------
+
+function Initialize-E2EWts {
+    if ('GkE2E.Wts' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace GkE2E
+{
+    public class WtsSession
+    {
+        public int SessionId;
+        public string WinStation;
+        public string State;
+        public string UserName;
+        public string Domain;
+    }
+
+    public static class Wts
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WTS_SESSION_INFO
+        {
+            public int SessionId;
+            public IntPtr pWinStationName;
+            public int State;
+        }
+
+        [DllImport("wtsapi32.dll", EntryPoint = "WTSEnumerateSessionsW", SetLastError = true)]
+        private static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr info, out int count);
+
+        [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr memory);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSLogoffSession(IntPtr server, int sessionId, bool wait);
+
+        private static readonly string[] States = { "Active", "Connected", "ConnectQuery", "Shadow", "Disconnected", "Idle", "Listen", "Reset", "Down", "Init" };
+
+        private static string Query(int sessionId, int infoClass)
+        {
+            IntPtr buffer;
+            int bytes;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, infoClass, out buffer, out bytes)) { return ""; }
+            try { return Marshal.PtrToStringUni(buffer) ?? ""; } finally { WTSFreeMemory(buffer); }
+        }
+
+        public static WtsSession[] List()
+        {
+            IntPtr info;
+            int count;
+            if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out info, out count))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            List<WtsSession> result = new List<WtsSession>();
+            try
+            {
+                int size = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+                for (int i = 0; i < count; i++)
+                {
+                    WTS_SESSION_INFO s = (WTS_SESSION_INFO)Marshal.PtrToStructure(new IntPtr(info.ToInt64() + i * size), typeof(WTS_SESSION_INFO));
+                    WtsSession item = new WtsSession();
+                    item.SessionId = s.SessionId;
+                    item.WinStation = Marshal.PtrToStringUni(s.pWinStationName) ?? "";
+                    item.State = (s.State >= 0 && s.State < States.Length) ? States[s.State] : s.State.ToString();
+                    item.UserName = Query(s.SessionId, 5);
+                    item.Domain = Query(s.SessionId, 7);
+                    result.Add(item);
+                }
+            }
+            finally { WTSFreeMemory(info); }
+            return result.ToArray();
+        }
+
+        public static bool Logoff(int sessionId)
+        {
+            return WTSLogoffSession(IntPtr.Zero, sessionId, true);
+        }
+    }
+}
+'@
+}
+
+function Get-E2EWtsSessions {
+    <# Every Windows session on this machine: id, window station, state, user and domain. #>
+    Initialize-E2EWts
+    return @([GkE2E.Wts]::List())
+}
+
+function Invoke-E2ELogoff {
+    <# Logs a session off and waits until it is gone. #>
+    param([Parameter(Mandatory = $true)][int]$SessionId)
+    Initialize-E2EWts
+    return [GkE2E.Wts]::Logoff($SessionId)
+}
+
+function Write-E2ESessions {
+    param([string]$Label = 'Sessions')
+    Write-Host "        $($Label):"
+    foreach ($s in @(Get-E2EWtsSessions)) {
+        Write-Host ("          {0,3}  {1,-14} {2,-12} {3}" -f $s.SessionId, $s.WinStation, $s.State, $(if ($s.UserName) { "$($s.Domain)\$($s.UserName)" } else { '' }))
+    }
+}
+
+function Enable-E2ERemoteDesktop {
+    <#
+    Lets a standard account log on through Remote Desktop from this machine to itself.
+    FOR DISPOSABLE CI MACHINES ONLY: switches Remote Desktop on, adds the account to Remote
+    Desktop Users, and lets the client use a saved credential for TERMSRV/* with NTLM (a
+    workgroup machine has no Kerberos). -WithoutNla switches Network Level Authentication off.
+    #>
+    param([Parameter(Mandatory = $true)][string]$UserName, [switch]$WithoutNla)
+    $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    Set-ItemProperty -LiteralPath $ts -Name 'fDenyTSConnections' -Value 0 -Type DWord
+    Set-ItemProperty -LiteralPath "$ts\WinStations\RDP-Tcp" -Name 'UserAuthentication' -Value $(if ($WithoutNla) { 0 } else { 1 }) -Type DWord
+    $members = @(Get-LocalGroupMember -SID 'S-1-5-32-555' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    if (-not ($members | Where-Object { $_ -like "*\$UserName" })) {
+        Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $UserName -ErrorAction Stop
+    }
+    $delegation = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation'
+    foreach ($name in @('AllowSavedCredentials', 'AllowSavedCredentialsWhenNTLMOnly')) {
+        New-Item -Path "$delegation\$name" -Force | Out-Null
+        Set-ItemProperty -LiteralPath $delegation -Name $name -Value 1 -Type DWord
+        Set-ItemProperty -LiteralPath "$delegation\$name" -Name '1' -Value 'TERMSRV/*' -Type String
+    }
+    Set-ItemProperty -LiteralPath $delegation -Name 'ConcatenateDefaults_AllowSaved' -Value 1 -Type DWord
+    Set-ItemProperty -LiteralPath $delegation -Name 'ConcatenateDefaults_AllowSavedNTLMOnly' -Value 1 -Type DWord
+    # The client of this (runner) account: connect although the server's certificate is self-signed.
+    $client = 'HKCU:\Software\Microsoft\Terminal Server Client'
+    New-Item -Path $client -Force | Out-Null
+    Set-ItemProperty -LiteralPath $client -Name 'AuthenticationLevelOverride' -Value 0 -Type DWord
+    $svc = Get-Service -Name 'TermService'
+    if ($svc.Status -ne 'Running') { Start-Service -Name 'TermService' }
+}
+
+function Write-E2EDefaultRdpFile {
+    <#
+    Writes the settings mstsc.exe uses with /v: (Default.rdp in the runner account's
+    Documents): no credential prompt, no server authentication prompt, no redirection.
+    #>
+    param([Parameter(Mandatory = $true)][string]$UserName, [switch]$WithoutCredSsp)
+    $lines = @(
+        'screen mode id:i:1', 'desktopwidth:i:1024', 'desktopheight:i:768', 'session bpp:i:16',
+        "username:s:$env:COMPUTERNAME\$UserName",
+        'prompt for credentials:i:0', 'promptcredentialonce:i:0', 'authentication level:i:0',
+        "enablecredsspsupport:i:$(if ($WithoutCredSsp) { 0 } else { 1 })", 'negotiate security layer:i:1',
+        'autoreconnection enabled:i:0', 'redirectclipboard:i:0', 'redirectprinters:i:0', 'redirectcomports:i:0',
+        'redirectsmartcards:i:0', 'redirectdrives:i:0', 'drivestoredirect:s:', 'audiomode:i:2', 'audiocapturemode:i:0',
+        'camerastoredirect:s:', 'devicestoredirect:s:', 'usbdevicestoredirect:s:', 'connection type:i:7',
+        'networkautodetect:i:0', 'bandwidthautodetect:i:0', 'displayconnectionbar:i:0', 'administrative session:i:0')
+    $documents = [Environment]::GetFolderPath('MyDocuments')
+    New-Item -ItemType Directory -Path $documents -Force | Out-Null
+    $path = Join-Path $documents 'Default.rdp'
+    [System.IO.File]::WriteAllLines($path, $lines, [System.Text.Encoding]::Unicode)
+    return $path
+}
+
+function Save-E2EScreenshot {
+    <# A picture of this process's desktop, for the diagnostics (nothing secret is on it: prompts mask passwords). #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+            $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+        Write-Host "        screenshot ($($bounds.Width)x$($bounds.Height)) saved as $Path"
+    } catch {
+        Write-Host "        no screenshot: $($_.Exception.Message)"
+    }
+}
+
+function Get-E2ETaskSchedulerEvents {
+    <# Task Scheduler operational events for one task since a time, with their named data fields. #>
+    param([Parameter(Mandatory = $true)][string]$TaskPath, [Parameter(Mandatory = $true)][datetime]$Since)
+    $result = @()
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $Since } -ErrorAction SilentlyContinue)
+    foreach ($e in $events) {
+        $xml = [xml]$e.ToXml()
+        $data = @{}
+        foreach ($d in @($xml.Event.EventData.Data)) { if ($d -and $d.Name) { $data[[string]$d.Name] = [string]$d.InnerText } }
+        if ($data['TaskName'] -eq $TaskPath) {
+            $result += [pscustomobject]@{ Id = $e.Id; Time = $e.TimeCreated; Data = $data; Message = ($e.Message -replace '\s+', ' ') }
+        }
+    }
+    return @($result | Sort-Object Time)
 }
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1242,38 @@ function Get-E2EProbeCommandLine {
             $PythonExe, $ProbeScript, $Port, $ApiKey, $OutFile, $DataDir, $InstallDir)
     if ($TryPipe) { $line += " --try-pipe $TryPipe" }
     return $line
+}
+
+function Get-E2ESignedClientLine {
+    <# The command line that runs tests\e2e\signed_client.py --scenario single (one request). #>
+    param(
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$ClientScript,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$ApiKey,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [string]$Mode = '',
+        [int]$TimeoutSeconds = 120
+    )
+    $line = ('"{0}" -I "{1}" --port {2} --api-key {3} --out "{4}" --scenario single --timeout {5}' -f `
+            $PythonExe, $ClientScript, $Port, $ApiKey, $OutFile, $TimeoutSeconds)
+    if ($Mode) { $line += " --mode $Mode" }
+    return $line
+}
+
+function Read-E2ESignedClientRequest {
+    <# The one request record signed_client.py --scenario single wrote ($null if there is none). #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $result = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $requests = @($result.requests)
+    if ($requests.Count -lt 1) { return $null }
+    return $requests[0]
+}
+
+function Get-E2EUnixTime {
+    <# Seconds since 1970 (UTC), as the stand-ins record time. #>
+    return ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0)
 }
 
 function Assert-E2EProbe {

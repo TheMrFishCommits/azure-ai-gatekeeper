@@ -15,10 +15,13 @@ Scenarios:
           event), a request the gateway rejects once with 401 and a claims
           challenge, one it rejects every time, then ``--count`` plain requests
   burst   ``--count`` plain requests, a little apart (run for two accounts at once)
-  single  one plain request
+  single  one request, with the gateway mode given by ``--mode`` (none: a plain one)
+
+Every request records when it was sent and how long the answer took.
+``--timeout`` bounds the wait for each answer (default 120 seconds).
 
 Usage: python -I signed_client.py --port 4000 --api-key <made-up value> --out result.json
-           [--scenario full|burst|single] [--count 5]
+           [--scenario full|burst|single] [--count 5] [--mode 401-once] [--timeout 120]
 """
 
 from __future__ import annotations
@@ -35,9 +38,10 @@ _CHAT = "/openai/v1/chat/completions"
 
 
 class _Client:
-    def __init__(self, port: int, api_key: str) -> None:
+    def __init__(self, port: int, api_key: str, timeout: float = 120.0) -> None:
         self.port = port
         self.api_key = api_key
+        self.timeout = timeout
         self.caller = os.environ.get("USERNAME", "")
 
     def send(
@@ -63,11 +67,13 @@ class _Client:
             {"model": "e2e", "stream": stream, "messages": [{"role": "user", "content": name}]}
         ).encode("utf-8")
         result: dict[str, object] = {"name": name, "request_id": request_id, "path": path, "mode": mode}
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        started = time.time()
+        result["sent_at"] = started
         try:
-            started = time.time()
             conn.request("POST", path, body=body, headers=headers)
             response = conn.getresponse()
+            result["answered_after_seconds"] = round(time.time() - started, 3)
             result["status"] = response.status
             result["content_type"] = response.getheader("Content-Type")
             result["transfer_encoding"] = response.getheader("Transfer-Encoding")
@@ -86,6 +92,7 @@ class _Client:
                         result["error_code"] = parsed["error"].get("code")
         except (OSError, http.client.HTTPException) as exc:
             result["exception"] = f"{type(exc).__name__}: {exc}"
+            result["failed_after_seconds"] = round(time.time() - started, 3)
         finally:
             conn.close()
         return result
@@ -113,9 +120,11 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--scenario", choices=("full", "burst", "single"), default="full")
     parser.add_argument("--count", type=int, default=5)
+    parser.add_argument("--mode", default="", choices=("", "401-once", "401-always", "sse"))
+    parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()
 
-    client = _Client(args.port, args.api_key)
+    client = _Client(args.port, args.api_key, args.timeout)
     key = args.api_key
     requests: list[dict[str, object]] = []
     if args.scenario == "full":
@@ -133,11 +142,17 @@ def main() -> int:
         requests.append(client.send("sse", _CHAT, {"api-key": key}, mode="sse", stream=True))
         requests.append(client.send("retry_once", _CHAT, {"api-key": key}, mode="401-once"))
         requests.append(client.send("retry_always", _CHAT, {"api-key": key}, mode="401-always"))
-    count = 1 if args.scenario == "single" else args.count
-    for i in range(count):
-        requests.append(client.send(f"plain_{i}", _CHAT, {"x-api-key": key}))
-        if args.scenario == "burst":
-            time.sleep(0.2)
+    if args.scenario == "single":
+        requests.append(
+            client.send(
+                "single", _CHAT, {"x-api-key": key}, mode=args.mode, stream=args.mode == "sse"
+            )
+        )
+    else:
+        for i in range(args.count):
+            requests.append(client.send(f"plain_{i}", _CHAT, {"x-api-key": key}))
+            if args.scenario == "burst":
+                time.sleep(0.2)
 
     observed = {
         "username": client.caller,

@@ -41,7 +41,8 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     from .agent import UserSessionAgent
 
     agent = UserSessionAgent(cfg)
-    agent.run_forever(use_tray=not args.no_tray)
+    # Without --no-tray, auth.enable_tray decides (None); --no-tray always turns it off.
+    agent.run_forever(use_tray=False if args.no_tray else None)
     return 0
 
 
