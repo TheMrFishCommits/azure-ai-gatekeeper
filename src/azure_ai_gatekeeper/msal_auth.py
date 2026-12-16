@@ -30,6 +30,18 @@ logger = logging.getLogger(__name__)
 _APP_RETRY_SECONDS = 30.0
 _APP_ERROR_DETAIL_CHARS = 300
 
+# What a device code sign-in shows the user. The flow MSAL returns also holds the
+# device code itself, which is a secret and never leaves the provider.
+_DEVICE_FLOW_PUBLIC_KEYS = ("message", "user_code", "verification_uri")
+# Answers that mean "nobody has entered the code yet": MSAL returns the last of them
+# when it stops polling because the code expired (or the sign-in was cancelled).
+_DEVICE_FLOW_WAITING_ERRORS = ("authorization_pending", "slow_down")
+
+
+def _bounded(text: object) -> str:
+    """One line of at most ``_APP_ERROR_DETAIL_CHARS`` characters."""
+    return " ".join(str(text).split())[:_APP_ERROR_DETAIL_CHARS]
+
 
 class AuthError(RuntimeError):
     """Raised when Microsoft Entra ID authentication fails or is required."""
@@ -127,6 +139,12 @@ class MsalTokenProvider:
         self._app_error: AuthError | None = None
         self._app_retry_at = 0.0
         self._last_token: TokenResult | None = None
+        # Device code sign-in started by begin_device_code_login() and completed in
+        # a background thread. Each sign-in (and each sign-out) takes a new
+        # generation, so a result that arrives for an older one is discarded.
+        self._login_generation = 0
+        self._pending_flow: dict[str, Any] | None = None
+        self._last_login_error: AuthError | None = None
 
     def _ensure_app(self) -> Any:
         """Return the MSAL application, creating it on first use (caller holds ``self._lock``).
@@ -147,7 +165,7 @@ class MsalTokenProvider:
         except AuthError as exc:
             error = exc
         except Exception as exc:
-            detail = " ".join(str(exc).split())[:_APP_ERROR_DETAIL_CHARS]
+            detail = _bounded(exc)
             error = AuthError(
                 f"Microsoft sign-in could not be set up for {self.cfg.authority} "
                 f"({type(exc).__name__}: {detail}). Check auth.tenant_id in config.toml "
@@ -204,9 +222,9 @@ class MsalTokenProvider:
 
     def _extract_result(self, result: dict[str, Any]) -> TokenResult:
         if "access_token" not in result:
-            err = result.get("error", "unknown_error")
-            desc = result.get("error_description") or str(result)
-            raise AuthError(f"Microsoft sign-in failed ({err}): {desc}", code=str(err))
+            err = _bounded(result.get("error") or "unknown_error")
+            desc = _bounded(result.get("error_description") or "no description")
+            raise AuthError(f"Microsoft sign-in failed ({err}): {desc}", code=err)
 
         expires_in = int(result.get("expires_in", 3600))
         expires_at = int(time.time()) + expires_in
@@ -249,10 +267,14 @@ class MsalTokenProvider:
                 "token_expires_in_seconds": expires_in,
                 "auth_flow": self.cfg.auth_flow,
                 "scopes": list(self.cfg.scopes),
+                "login_pending": self._device_login_pending_locked(),
             }
             if problem is not None:
                 status["error"] = str(problem)
                 status["error_code"] = problem.code
+            if self._last_login_error is not None:
+                status["last_login_error"] = str(self._last_login_error)
+                status["last_login_error_code"] = self._last_login_error.code
             return status
 
     def get_token(
@@ -331,6 +353,16 @@ class MsalTokenProvider:
                 except Exception as exc:
                     logger.debug("Silent WAM SSO attempt skipped: %s", exc)
 
+            if self.cfg.auth_flow == "device_code":
+                # Never started for a request: its code would be seen by nobody, and
+                # the request would wait until the code expires. The user starts it
+                # where the code is shown.
+                raise AuthError(
+                    "Microsoft sign-in required. Run 'azure-ai-gatekeeper login', which "
+                    "shows the code to enter, or click 'Sign in to Microsoft' in the "
+                    "Azure AI Gatekeeper tray icon.",
+                    code="login_required",
+                )
             if not interactive_ok:
                 raise AuthError(
                     "Microsoft sign-in required. Click 'Sign In' in the AI Gateway Proxy "
@@ -346,6 +378,96 @@ class MsalTokenProvider:
         with self._lock:
             return self._acquire_interactive_locked(list(self.cfg.scopes))
 
+    def _device_login_pending_locked(self) -> bool:
+        return self._pending_flow is not None
+
+    def _initiate_device_flow_locked(self, app: Any, target_scopes: list[str]) -> dict[str, Any]:
+        """Start a device code flow (caller holds ``self._lock``); errors are bounded."""
+        flow = app.initiate_device_flow(scopes=target_scopes)
+        if not isinstance(flow, dict) or not all(flow.get(k) for k in _DEVICE_FLOW_PUBLIC_KEYS):
+            # The answer is not shown as a whole: a partial flow may hold the device code.
+            err = flow.get("error") if isinstance(flow, dict) else None
+            desc = flow.get("error_description") if isinstance(flow, dict) else None
+            raise AuthError(
+                f"Failed to start the device code sign-in ({_bounded(err or 'no user code')}): "
+                f"{_bounded(desc or 'the sign-in service did not return a code')}",
+                code="device_flow_error",
+            )
+        try:
+            expires_in = int(flow.get("expires_in") or 900)
+        except (TypeError, ValueError):
+            expires_in = 900
+        flow.setdefault("expires_at", time.time() + expires_in)
+        return flow
+
+    @staticmethod
+    def _device_flow_public_info(flow: dict[str, Any]) -> dict[str, Any]:
+        info: dict[str, Any] = {k: str(flow[k]) for k in _DEVICE_FLOW_PUBLIC_KEYS}
+        info["expires_in"] = max(0, int(float(flow["expires_at"]) - time.time()))
+        return info
+
+    def begin_device_code_login(self) -> dict[str, Any]:
+        """Start a device code sign-in and return what the user must see, at once.
+
+        Returns ``message``, ``user_code``, ``verification_uri`` and ``expires_in``
+        (never the device code). The sign-in is completed by a background thread
+        that does not hold the provider lock while it waits, so token requests
+        are answered meanwhile. While one is pending and its code has not
+        expired, the same code is returned instead of starting another.
+        ``get_status()`` reports ``login_pending`` and, after a failure,
+        ``last_login_error``.
+        """
+        with self._lock:
+            pending = self._pending_flow
+            if pending is not None and time.time() < float(pending["expires_at"]):
+                return self._device_flow_public_info(pending)
+            app = self._ensure_app()
+            flow = self._initiate_device_flow_locked(app, list(self.cfg.scopes))
+            if pending is not None:
+                pending["expires_at"] = 0  # MSAL stops polling for the old code
+            self._login_generation += 1
+            generation = self._login_generation
+            self._pending_flow = flow
+            self._last_login_error = None
+            logger.warning("Microsoft Device Login: %s", flow["message"])
+            threading.Thread(
+                target=self._complete_device_code_login,
+                args=(app, flow, generation),
+                name="device-code-login",
+                daemon=True,
+            ).start()
+            return self._device_flow_public_info(flow)
+
+    def _complete_device_code_login(
+        self, app: Any, flow: dict[str, Any], generation: int
+    ) -> None:
+        """Wait for the user to enter the code (without the lock), then record the outcome."""
+        try:
+            result = app.acquire_token_by_device_flow(flow)
+        except Exception as exc:
+            result = {"error": type(exc).__name__, "error_description": str(exc)}
+        if not isinstance(result, dict):
+            result = {"error": "unknown_error"}
+        with self._lock:
+            if generation != self._login_generation:
+                logger.info("A device code sign-in ended after sign-out or a newer sign-in; ignored.")
+                return
+            self._pending_flow = None
+            try:
+                if result.get("error") in _DEVICE_FLOW_WAITING_ERRORS:
+                    raise AuthError(
+                        "The sign-in code expired before it was entered. Run "
+                        "'azure-ai-gatekeeper login' again.",
+                        code="expired_token",
+                    )
+                token = self._extract_result(result)
+            except AuthError as exc:
+                self._last_login_error = exc
+                logger.warning("Device code sign-in did not complete: %s", exc)
+                return
+            self._last_login_error = None
+            logger.info("Device code sign-in completed for %s", token.account_username)
+
     def _acquire_interactive_locked(
         self,
         target_scopes: list[str],
@@ -359,12 +481,7 @@ class MsalTokenProvider:
         """
         app = self._ensure_app()
         if self.cfg.auth_flow == "device_code":
-            flow = app.initiate_device_flow(scopes=target_scopes)
-            if "user_code" not in flow:
-                raise AuthError(
-                    f"Failed to start device code flow: {flow}",
-                    code="device_flow_error",
-                )
+            flow = self._initiate_device_flow_locked(app, target_scopes)
             logger.warning("Microsoft Device Login: %s", flow.get("message", ""))
             result = app.acquire_token_by_device_flow(flow)
             return self._extract_result(result)
@@ -395,6 +512,12 @@ class MsalTokenProvider:
     def logout(self) -> None:
         """Remove cached MSAL accounts and delete this user's DPAPI token cache file."""
         with self._lock:
+            # A device code sign-in still waiting is stopped, and its result ignored.
+            self._login_generation += 1
+            if self._pending_flow is not None:
+                self._pending_flow["expires_at"] = 0
+            self._pending_flow = None
+            self._last_login_error = None
             app = self._app
             if app is not None:
                 for acc in list(app.get_accounts()):

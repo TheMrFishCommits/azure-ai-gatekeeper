@@ -739,17 +739,23 @@ jobs:
               @{ Name = $env:GK_OTHER_USER; Sid = $env:GK_OTHER_USER_SID; Env = 'GK_OTHER'
                  Run = @{ TaskName = 'gk-e2e-run-other'; RunFile = 'run-other.cmd'; ControlDir = "$work\ctl"; OutDir = "$work\out" } })
           $accounts = @{}
+          $shownCodes = @{}
           $envLines = ''
           foreach ($u in $users) {
               $run = $u.Run
-              # The user's own command line asks the user's agent to sign in ('login' over the pipe).
-              $login = Invoke-E2EAsUser -Id "login-$($u.Name)" -CommandLine "$cli login" -TimeoutSeconds 150 @run
+              # The user's own command line asks the user's agent to sign in ('login' over the
+              # pipe): the agent answers at once with the code, which the command prints, and
+              # the command then asks the agent for its status until the sign-in has ended.
+              $login = Invoke-E2EAsUser -Id "login-$($u.Name)" -CommandLine "$cli login" -TimeoutSeconds 90 @run
               Write-Host $login.Output
               Assert-E2EEqual $login.ExitCode 0 "'azure-ai-gatekeeper login' succeeds for $($u.Name)"
-              $l = $null
-              try { $l = $login.Output | ConvertFrom-Json } catch { Write-Host 'login output is not JSON' }
-              Assert-E2E ($l.ok -eq $true) '... the agent reports a completed sign-in'
-              Assert-E2E ([string]$l.account -match '^gk-e2e-signin-\d+@e2e\.invalid$') "... as the identity the stand-in issued ($($l.account))"
+              $answer = ConvertFrom-E2ELoginOutput -Output $login.Output
+              $l = $answer.Json
+              $shown = [regex]::Match($answer.Text, 'open the page https://\S+ and enter the code (GK[0-9A-F]{8})')
+              Assert-E2E $shown.Success '... it printed the address and the code to enter'
+              $shownCodes[$u.Name] = $shown.Groups[1].Value
+              Assert-E2E ($l.ok -eq $true -and $l.signed_in -eq $true -and $l.login_pending -eq $false) '... then the agent''s status once the sign-in had finished'
+              Assert-E2E ([string]$l.account -match '^gk-e2e-signin-\d+@e2e\.invalid$') "... signed in as the identity the stand-in issued ($($l.account))"
               Assert-E2E (-not ($login.Output -match 'eyJ')) '... and prints no token'
               $accounts[$u.Name] = [string]$l.account
 
@@ -775,6 +781,8 @@ jobs:
           $deviceCodes = @($events | Where-Object { $_.endpoint -eq 'devicecode' })
           Assert-E2EEqual $deviceCodes.Count 2 'the stand-in issued one device code per sign-in'
           Assert-E2E (@($deviceCodes | Where-Object { -not $_.client_id_ok -or $_.status -ne 200 }).Count -eq 0) '... to the configured client ID'
+          $issuedCodes = @($deviceCodes | ForEach-Object { [string]$_.user_code } | Sort-Object)
+          Assert-E2EEqual ($issuedCodes -join ',') ((@($shownCodes.Values) | Sort-Object) -join ',') '... and each user''s login command showed that user''s code'
           foreach ($dc in $deviceCodes) {
               $polls = @($events | Where-Object { $_.endpoint -eq 'token' -and $_.user_code -eq $dc.user_code })
               Write-Host "        device code $($dc.user_code): $((@($polls | ForEach-Object { if ($_.status -eq 200) { "issued to $($_.username)" } else { $_.error } })) -join ', ')"
@@ -1017,18 +1025,15 @@ jobs:
           Complete-E2EStep
 
       # Entra ID answers invalid_grant for a refresh token that was revoked or has expired.
-      # The configuration is the installer's (auth.auto_interactive_login = true, and the
-      # default proxy.token_request_timeout_seconds of 180), so the agent starts a sign-in
-      # of its own; with the device code flow its code is only in the agent's log, and the
-      # stand-in never completes it. The stand-in gives that code a lifetime a little longer
-      # than the service's deadline (Entra ID: 15 minutes), so the agent is free again soon
-      # after the service has answered.
-      - name: Sign-in stand-in - a refused refresh token gets the documented answer, and 'login' restores service
+      # The configuration is the installer's (auth.auto_interactive_login = true). With the
+      # device code flow the agent never starts a sign-in for a request, since nobody would
+      # see its code: the request is answered 401 login_required at once, and the user signs
+      # in again with 'azure-ai-gatekeeper login', which shows the code and waits.
+      - name: Sign-in stand-in - a refused refresh token is answered 401 login_required at once, and 'login' restores service
         shell: powershell
         run: |
           . $env:GK_HELPERS
           $work = $env:GK_WORK
-          $deadline = 180
           $configPath = "$env:GK_DATA_DIR\config.toml"
           $cli = "`"$env:GK_INSTALL_DIR\venv-agent\Scripts\python.exe`" -I -m azure_ai_gatekeeper --config `"$configPath`""
           $asUser = @{ TaskName = 'gk-e2e-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
@@ -1038,12 +1043,10 @@ jobs:
           $idpLog = "$work\srv\idp-events.jsonl"
           $control = "$work\srv\idp-control.json"
           $configText = Read-E2ETextFile -Path $configPath
-          Assert-E2E (-not $configText.Contains('token_request_timeout_seconds')) "config.toml leaves proxy.token_request_timeout_seconds at its default ($deadline s)"
           Assert-E2E ($configText.Contains('auto_interactive_login = true')) 'config.toml has auth.auto_interactive_login = true (the installer''s value)'
 
           $revokedAt = Get-E2EUnixTime
-          Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt
-              hold_device_codes = $true; device_code_lifetime_seconds = ($deadline + 20) }
+          Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt }
           $wait = [double]$env:GK_SHORT_TOKEN_EXP - 120 - (Get-E2EUnixTime) + 3
           if ($wait -gt 0) {
               Write-Host ("Waiting {0:N0} s, until the agent no longer serves the token it holds" -f $wait)
@@ -1052,53 +1055,63 @@ jobs:
 
           $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
           Write-Host "A request from $env:GK_USER, whose refresh tokens the sign-in service now refuses"
-          $run = Start-E2EAsUser -Id 'refused' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused.json" -TimeoutSeconds 300) @asUser
-          Start-Sleep -Seconds 10
-          Write-Host "Meanwhile $env:GK_OTHER_USER is served as before"
-          $o = Invoke-E2EAsUser -Id 'refused-other' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused-other.json") @asOther
-          $oq = Read-E2ESignedClientRequest -Path "$work\out\refused-other.json"
-          $og = @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $oq.request_id })
-          Assert-E2E ($o.ExitCode -eq 0 -and $oq.status -eq 200) "$env:GK_OTHER_USER's request is answered 200 while $env:GK_USER's agent is busy"
-          Assert-E2E ($og.Count -eq 1 -and $og[0].credentials.authorization[0].claims.preferred_username -eq $env:GK_OTHER_ACCOUNT) "... with $env:GK_OTHER_USER's own token"
-
-          $done = Wait-E2EAsUser -Run $run -TimeoutSeconds 330
-          Assert-E2EEqual $done.ExitCode 0 "the client ran as $env:GK_USER"
+          $r = Invoke-E2EAsUser -Id 'refused' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused.json") @asUser
+          Assert-E2EEqual $r.ExitCode 0 "the client ran as $env:GK_USER"
           $q = Read-E2ESignedClientRequest -Path "$work\out\refused.json"
           Write-Host "        answer: status $($q.status), code $($q.error_code), after $($q.answered_after_seconds) s $($q.exception)"
-          Assert-E2EEqual $q.status 504 'the client got 504, the documented answer when the agent does not answer in time'
-          Assert-E2EEqual $q.error_code 'agent_timeout' '... with code agent_timeout'
-          Assert-E2E ([double]$q.answered_after_seconds -ge ($deadline - 1) -and [double]$q.answered_after_seconds -le ($deadline + 15)) "... at the service's deadline of $deadline s, not later ($($q.answered_after_seconds) s)"
+          Write-Host "        message: $($q.json.error.message)"
+          Assert-E2EEqual $q.status 401 'the client got 401'
+          Assert-E2EEqual $q.error_code 'login_required' '... with code login_required'
+          Assert-E2E ([string]$q.json.error.message -match 'azure-ai-gatekeeper login') '... telling the user to run azure-ai-gatekeeper login'
+          Assert-E2E ([double]$q.answered_after_seconds -lt 30) "... at once, not at the service's deadline ($($q.answered_after_seconds) s)"
           Assert-E2EEqual @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $q.request_id }).Count 0 'nothing was forwarded to the gateway'
 
           $new = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore)
+          Write-Host "        sign-in service requests for it: $((@($new | ForEach-Object { "$($_.endpoint) $($_.grant_type) $($_.status) $($_.error)" })) -join '; ')"
           $refused = @($new | Where-Object { $_.endpoint -eq 'token' -and $_.grant_type -eq 'refresh_token' -and $_.error -eq 'invalid_grant' -and $_.refused_by_control })
           Assert-E2E ($refused.Count -ge 1 -and @($refused | Where-Object { $_.username -ne $env:GK_USER_ACCOUNT }).Count -eq 0) "the agent redeemed its refresh token and the stand-in refused it with invalid_grant ($($refused.Count) time(s))"
-          $codes = @($new | Where-Object { $_.endpoint -eq 'devicecode' })
-          Assert-E2E ($codes.Count -eq 1 -and $codes[0].held) 'the agent then started a device code sign-in (auth.auto_interactive_login), which nobody completes'
-          $userCode = ''
-          if ($codes.Count -ge 1) { $userCode = [string]$codes[0].user_code }
-          $polls = @($new | Where-Object { $_.endpoint -eq 'token' -and $userCode -and $_.user_code -eq $userCode })
-          Assert-E2E ($polls.Count -ge 1 -and @($polls | Where-Object { $_.status -eq 200 }).Count -eq 0) "... polled $($polls.Count) time(s), never answered with tokens"
+          Assert-E2EEqual @($new | Where-Object { $_.endpoint -eq 'devicecode' }).Count 0 'the agent started no device code sign-in of its own (auth.auto_interactive_login does not apply to the device code flow)'
           Assert-E2EEqual @($new | Where-Object { $_.endpoint -eq 'token' -and $_.status -eq 200 }).Count 0 'no token was issued'
-          $agentLog = Read-E2ETextFile -Path "$work\out\agent-signed-$env:GK_USER.log"
-          Assert-E2E ($userCode -and $agentLog.Contains($userCode)) 'the agent logged the instructions for that sign-in (where a device code is shown)'
           $serviceLog = Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs"
-          Assert-E2E ($serviceLog -match ('Auth agent for \S*' + [regex]::Escape($env:GK_USER) + ' did not answer within ' + $deadline + ' s')) 'the service logged that the agent did not answer in time'
+          Assert-E2E (-not ($serviceLog -match ('Auth agent for \S*' + [regex]::Escape($env:GK_USER) + ' did not answer within'))) 'the service did not wait for the agent until its deadline'
 
-          Write-Host "$env:GK_USER runs 'azure-ai-gatekeeper login' and signs in again"
+          Write-Host "$env:GK_OTHER_USER is served as before"
+          $o = Invoke-E2EAsUser -Id 'refused-other' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\refused-other.json") @asOther
+          $oq = Read-E2ESignedClientRequest -Path "$work\out\refused-other.json"
+          $og = @(Read-E2EJsonLines -Path $gatewayLog | Where-Object { $_.request_id -eq $oq.request_id })
+          Assert-E2E ($o.ExitCode -eq 0 -and $oq.status -eq 200) "$env:GK_OTHER_USER's request is answered 200"
+          Assert-E2E ($og.Count -eq 1 -and $og[0].credentials.authorization[0].claims.preferred_username -eq $env:GK_OTHER_ACCOUNT) "... with $env:GK_OTHER_USER's own token"
+
+          Write-Host "$env:GK_USER runs 'azure-ai-gatekeeper login' and nobody enters the code before it expires"
           Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt
-              hold_device_codes = $false; reuse_identity = $env:GK_USER_ACCOUNT }
+              hold_device_codes = $true; device_code_lifetime_seconds = 12 }
           $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
-          $login = Invoke-E2EAsUser -Id 'relogin' -CommandLine "$cli login" -TimeoutSeconds 240 @asUser
+          $expired = Invoke-E2EAsUser -Id 'login-expired' -CommandLine "$cli login" -TimeoutSeconds 90 @asUser
+          Write-Host $expired.Output
+          Assert-E2EEqual $expired.ExitCode 1 "'azure-ai-gatekeeper login' exits with 1"
+          $e = ConvertFrom-E2ELoginOutput -Output $expired.Output
+          $codes = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore | Where-Object { $_.endpoint -eq 'devicecode' })
+          Assert-E2E ($codes.Count -eq 1 -and $codes[0].held) 'the agent started one device code sign-in, which nobody completes'
+          Assert-E2E ($codes.Count -eq 1 -and $e.Text.Contains([string]$codes[0].user_code)) '... and the command showed its code'
+          Assert-E2E ($e.Json.ok -eq $false -and $e.Json.error_code -eq 'expired_token') "... then said that the code expired ($($e.Json.error_code))"
+          Assert-E2E (-not ($expired.Output -match 'eyJ')) '... and printed no token'
+
+          Write-Host "$env:GK_USER runs 'azure-ai-gatekeeper login' again and signs in"
+          Set-E2EStandinControl -Path $control -Settings @{ token_lifetime_seconds = 160; refuse_refresh_tokens_issued_before = $revokedAt
+              reuse_identity = $env:GK_USER_ACCOUNT }
+          $eventsBefore = @(Read-E2EJsonLines -Path $idpLog).Count
+          $login = Invoke-E2EAsUser -Id 'relogin' -CommandLine "$cli login" -TimeoutSeconds 90 @asUser
           Write-Host $login.Output
           Assert-E2EEqual $login.ExitCode 0 "'azure-ai-gatekeeper login' succeeds"
-          $l = $null
-          try { $l = $login.Output | ConvertFrom-Json } catch { Write-Host 'login output is not JSON' }
-          Assert-E2EEqual $l.account $env:GK_USER_ACCOUNT '... for the same account'
+          $answer = ConvertFrom-E2ELoginOutput -Output $login.Output
+          $l = $answer.Json
+          Assert-E2E ($l.signed_in -eq $true -and $l.account -eq $env:GK_USER_ACCOUNT -and -not $l.last_login_error) '... for the same account, with no error left from the expired code'
           Assert-E2E (-not ($login.Output -match 'eyJ')) '... and prints no token'
           $new = @(Read-E2EJsonLines -Path $idpLog | Select-Object -Skip $eventsBefore)
+          $codes = @($new | Where-Object { $_.endpoint -eq 'devicecode' })
+          Assert-E2E ($codes.Count -eq 1 -and $answer.Text.Contains([string]$codes[0].user_code)) 'the command showed the code of the one device code sign-in it started'
           $issued = @($new | Where-Object { $_.endpoint -eq 'token' -and $_.status -eq 200 })
-          Assert-E2E ($issued.Count -eq 1 -and $issued[0].grant_type -eq 'urn:ietf:params:oauth:grant-type:device_code' -and $issued[0].username -eq $env:GK_USER_ACCOUNT) 'the stand-in issued tokens for a new device code, to that account'
+          Assert-E2E ($issued.Count -eq 1 -and $issued[0].grant_type -eq 'urn:ietf:params:oauth:grant-type:device_code' -and $issued[0].username -eq $env:GK_USER_ACCOUNT) 'the stand-in issued tokens for that device code, to that account'
 
           Write-Host 'Requests are served again'
           $r = Invoke-E2EAsUser -Id 'after-relogin' -CommandLine (Get-E2ESignedClientLine @clientArgs -OutFile "$work\out\after-relogin.json") @asUser
@@ -1110,7 +1123,7 @@ jobs:
           $status = Invoke-E2EAsUser -Id 'status-after-relogin' -CommandLine "$cli status" @asUser
           $s = $null
           try { $s = $status.Output | ConvertFrom-Json } catch { Write-Host 'status output is not JSON' }
-          Assert-E2E ($s.signed_in -eq $true -and $s.account -eq $env:GK_USER_ACCOUNT) 'the agent reports the user signed in'
+          Assert-E2E ($s.signed_in -eq $true -and $s.account -eq $env:GK_USER_ACCOUNT -and $s.login_pending -eq $false) 'the agent reports the user signed in'
           $agentPids = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $env:GK_USER_SID } | ForEach-Object { $_.ProcessId } | Sort-Object)
           Assert-E2EEqual ($agentPids -join ',') $env:GK_USER_AGENT_PIDS 'the agent process is the same (not restarted)'
           Assert-E2EEqual (Get-CimInstance -ClassName Win32_Service -Filter "Name='AzureAIGatekeeper'").ProcessId $env:GK_SERVICE_PID 'the service process is the same (not restarted)'

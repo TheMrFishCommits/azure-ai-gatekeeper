@@ -555,6 +555,21 @@ function Read-E2EJsonLines {
     return $result
 }
 
+function ConvertFrom-E2ELoginOutput {
+    <#
+    Splits what 'azure-ai-gatekeeper login' printed with the device code flow: the
+    instructions (Text, everything before the first line that starts with '{') and the
+    JSON answer it printed when the sign-in ended (Json; $null if there is none).
+    #>
+    param([AllowEmptyString()][string]$Output)
+    $text = [string]$Output
+    $m = [regex]::Match($text, '(?m)^\{')
+    if (-not $m.Success) { return [pscustomobject]@{ Text = $text; Json = $null } }
+    $json = $null
+    try { $json = $text.Substring($m.Index) | ConvertFrom-Json } catch { Write-Host 'the login output does not end with JSON' }
+    return [pscustomobject]@{ Text = $text.Substring(0, $m.Index); Json = $json }
+}
+
 # ---------------------------------------------------------------------------
 # Name resolution for the stand-in sign-in service
 # ---------------------------------------------------------------------------

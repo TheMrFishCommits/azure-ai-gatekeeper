@@ -161,8 +161,8 @@ Supported actions:
 | Action | Request Example | Response Example |
 | --- | --- | --- |
 | `get_token` | `{"action":"get_token","force_refresh":false,"claims_challenge":null}` | `{"ok":true,"access_token":"eyJ...","expires_at":1790000000,"expires_in":3540,"account":"alice@contoso.com"}` |
-| `status` | `{"action":"status"}` | `{"ok":true,"signed_in":true,"account":"alice@contoso.com","token_expires_in_seconds":3540,"windows_user":"CONTOSO\\alice","sid":"S-1-5-21-...","session_id":2}` |
-| `login` | `{"action":"login"}` | `{"ok":true,"account":"alice@contoso.com","expires_in":3599}` |
+| `status` | `{"action":"status"}` | `{"ok":true,"signed_in":true,"account":"alice@contoso.com","token_expires_in_seconds":3540,"login_pending":false,"windows_user":"CONTOSO\\alice","sid":"S-1-5-21-...","session_id":2}` (after a failed device code sign-in also `last_login_error`, `last_login_error_code`) |
+| `login` | `{"action":"login"}` | `{"ok":true,"account":"alice@contoso.com","expires_in":3599}`; with `auth_flow = "device_code"` at once `{"ok":true,"pending":true,"message":"To sign in, ...","user_code":"ABCD1234","verification_uri":"https://microsoft.com/devicelogin","expires_in":900}`, after which the CLI polls `status` until `login_pending` is false |
 | `logout` | `{"action":"logout"}` | `{"ok":true}` |
 
 ---

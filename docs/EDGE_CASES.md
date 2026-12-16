@@ -59,10 +59,10 @@ shared service.
 | Another process creates a pipe with the agent's name first | The agent fails to start (it requires to be the first instance), so the situation is noticed. Requests for that user fail rather than being answered by the wrong party's token, since the service only accepts token-shaped replies and the token is useless for another identity. Service for that user is denied until the squatter is gone. | `pipe_ipc` | `test_duplicate_first_instance_blocked`; **Limit** (denial of service) |
 | The agent is not running | 401 with a message that says so. | `proxy_service._fetch_user_jwt` | `test_agent_stopped_returns_clear_401`; install job (two accounts without an agent, while another user's agent runs) |
 | The agent starts while the sign-in service cannot be reached, or `auth.tenant_id` names a tenant the sign-in service does not know | The agent starts and serves its pipe. MSAL is set up on first use, not at start; a failure is answered as `authority_unavailable` with the reason (bounded in length), shown by `status` and `whoami` as not signed in, remembered for 30 seconds so that a burst of requests does not repeat the failing call, and then tried again. The request gets 401 with that reason instead of "agent not running". | `msal_auth.MsalTokenProvider._ensure_app` | `tests/test_msal_auth.py`; install job (made-up tenant) |
-| The agent does not answer (a sign-in window is open, or it hangs) | The service's pipe exchange has a deadline (`token_request_timeout_seconds`); on expiry the request gets 504 and nothing is forwarded. | `pipe_ipc._overlapped_transfer` | `test_slow_agent_times_out_and_fast_agent_still_answers`, `test_agent_timeout_becomes_a_504_and_nothing_is_forwarded`; install job (refused refresh token, below) |
+| The agent does not answer (a sign-in window is open, or it hangs) | The service's pipe exchange has a deadline (`token_request_timeout_seconds`); on expiry the request gets 504 and nothing is forwarded. | `pipe_ipc._overlapped_transfer` | `test_slow_agent_times_out_and_fast_agent_still_answers`, `test_agent_timeout_becomes_a_504_and_nothing_is_forwarded` |
 | A user's access token expires | The agent serves the token it holds while more than `auth.token_expiry_buffer_seconds` remain. After that it asks MSAL, which treats a cached token with less than five minutes left as expired and redeems the refresh token; the request carries the new token, and the user does nothing. | `msal_auth.MsalTokenProvider.get_token` | install job (160-second tokens through the installed service: reused while fresh, replaced after expiry by one refresh token grant) |
-| The sign-in service refuses the refresh token (`invalid_grant`: revoked, expired, or a policy demands a new sign-in) | With `auth.auto_interactive_login = true` (the installer's value) the agent starts an interactive sign-in for that request. If it is not completed before `proxy.token_request_timeout_seconds` (180 s), the request gets 504 `agent_timeout` and nothing is forwarded; other users are not affected. The agent keeps waiting for that sign-in until it ends (a device code: until the code expires, 15 minutes with Entra ID), and that user's further requests and `login` wait for it; then `azure-ai-gatekeeper login` signs the user in again without restarting the agent or the service. With `auto_interactive_login = false` the request gets 401 `login_required` at once. | `msal_auth.MsalTokenProvider.get_token`, `proxy_service._fetch_user_jwt` | install job (device code flow; the stand-in lets the abandoned code expire 20 s after the deadline); `auto_interactive_login = false` is not exercised; **Limit** (the wait) |
-| `auth_flow = "device_code"` and the agent starts a sign-in by itself (a request, or the tray menu) | The code and the address to enter it at are written to the agent's log only. The agent the logon task starts runs windowless and has no log, so the user cannot see them; `azure-ai-gatekeeper login` prints its answer only when the sign-in has finished. The device code flow is therefore usable only where someone can read the agent's output. | `msal_auth.MsalTokenProvider._acquire_interactive_locked` | **Limit**; the install job reads the code from a console agent's log |
+| The sign-in service refuses the refresh token (`invalid_grant`: revoked, expired, or a policy demands a new sign-in) | With the broker or browser flow and `auth.auto_interactive_login = true` (the installer's value) the agent opens a sign-in window for that request. If it is not completed before `proxy.token_request_timeout_seconds` (180 s), the request gets 504 `agent_timeout` and nothing is forwarded; other users are not affected; the agent keeps waiting for that window until it is completed or closed, and that user's further requests wait for it. With `auth_flow = "device_code"` (whatever `auto_interactive_login` says), or with `auto_interactive_login = false`, no sign-in is started: the request gets 401 `login_required` at once, with a message that says to run `azure-ai-gatekeeper login`, and nothing is forwarded. `login` signs the user in again without restarting the agent or the service. | `msal_auth.MsalTokenProvider.get_token`, `proxy_service._fetch_user_jwt` | `test_get_token_asks_for_login_without_starting_a_device_code`; install job (device code flow: 401 at once, no device code started by the agent, then `login`); the broker and browser flows and `auto_interactive_login = false` are not exercised; **Limit** (the wait for a window) |
+| `auth_flow = "device_code"`: the user must see the code | Only the user starts a device code sign-in (a request never does, row above). `azure-ai-gatekeeper login` asks the agent to start one; the agent answers at once with the address, the code and its lifetime (never the device code itself), and the command prints them, then asks the agent for its status every 3 s until the sign-in has ended: exit 0 when signed in (the status is printed), 1 when it failed or the code expired (the reason is printed), 130 on Ctrl+C. The tray menu's sign-in shows the same text as a notification and changes its icon when the sign-in ends. The agent completes the sign-in in a background thread that does not hold the provider's lock while it waits, so token requests are served meanwhile. A second `login` while the code is valid gets the same code; signing out cancels a waiting sign-in, and a result that arrives after that is discarded. `status` reports `login_pending`, and `last_login_error` and `last_login_error_code` (bounded in length) after a failed sign-in. | `msal_auth.MsalTokenProvider.begin_device_code_login`, `agent.UserSessionAgent._handle_pipe_request`, `__main__._wait_for_device_code_login` | `tests/test_device_code_login.py` (12 tests); install job (each user's `login` prints the code, then the status; a code nobody enters ends with exit 1 and `expired_token`); the tray notification is not exercised |
 | The agent answers with something that is not a token, or a broken frame | 502; the value is never placed in a header. | `proxy_service._fetch_user_jwt` | `test_token_that_is_not_token_shaped_is_never_forwarded`, `test_broken_agent_reply_becomes_a_502` |
 | Health and identity endpoints are called | They never return tokens. The health endpoint is answered before the identity check (the installer and monitors rely on it) but behind the `Host` and `Origin` gates; it reports version and upstream address to any local caller. | `proxy_service` | `test_health_and_whoami_never_leak_tokens`; **Limit** (information only) |
 
@@ -210,9 +210,11 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
    An administrator edit sets that authority and `auth_flow = "device_code"`; the service
    restarts. Each of the two standard users gets an agent (the logon task's program and
    arguments, console interpreter, debug logging) and runs `azure-ai-gatekeeper login`:
-   the agent fetches the OpenID configuration, starts a device code flow, logs the
-   instructions, polls until the stand-in approves (one `authorization_pending`, then
-   tokens), reports the account, and writes its DPAPI-encrypted cache. The two users get
+   the agent fetches the OpenID configuration, starts a device code flow and answers at
+   once with the instructions, which the command prints (the stand-in's code is the one
+   shown); the agent polls until the stand-in approves (one `authorization_pending`, then
+   tokens) and writes its DPAPI-encrypted cache, and the command, asking for the agent's
+   status meanwhile, prints the signed-in account and exits with 0. The two users get
    different identities. Then, from each user's own process (`tests/e2e/signed_client.py`):
    - every API key style of the README table (`Authorization: Bearer`, `x-api-key`,
      `api-key`, `Ocp-Apim-Subscription-Key`, `x-goog-api-key`, `?key=`) is forwarded once
@@ -239,17 +241,17 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
      code). The gateway received it after the old token's `exp` and before the new one's.
      Agent and service processes are the same as before;
    - **a refused refresh token**: the stand-in refuses every refresh token issued so far
-     (`invalid_grant`) and never completes a device code. With the installer's
-     configuration (`auto_interactive_login = true`, the default 180-second
-     `token_request_timeout_seconds`), the next request makes the agent redeem its refresh
-     token (refused), start a device code sign-in (logged by the agent, polled, never
-     completed) and keep waiting; the client gets 504 `agent_timeout` at the service's
-     deadline, nothing is forwarded, and the service logs the timeout. Meanwhile the
-     second user's request is answered 200 with that user's own token. The stand-in lets
-     the abandoned code expire 20 seconds after the deadline (Entra ID: 15 minutes). Then
-     the user runs `azure-ai-gatekeeper login`, which completes once that code has expired;
-     the stand-in signs the same account in again, the next request carries the token of
-     that sign-in, and agent and service processes are still the same.
+     (`invalid_grant`). With the installer's configuration (`auto_interactive_login =
+     true`), the next request makes the agent redeem its refresh token (refused) and the
+     client gets 401 `login_required` at once, with a message that names
+     `azure-ai-gatekeeper login`; nothing is forwarded, the agent starts no device code
+     sign-in, and the service did not wait for it. The second user's request is answered
+     200 with that user's own token. The user then runs `login` while the stand-in leaves
+     device codes uncompleted and gives them a 12-second lifetime: the command prints the
+     code and exits with 1 and `expired_token` once it has expired. A second `login`, with
+     the stand-in approving again, signs the same account in; the command printed that
+     sign-in's code, the next request carries its token, and agent and service processes
+     are still the same.
    Finally every service log, agent debug log, client output, both stand-ins' records,
    `config.toml` and both encrypted caches are searched for every access, ID and refresh
    token and device code the stand-in issued (also for JWT signatures alone, in UTF-8 and
@@ -385,10 +387,10 @@ Chocolatey), so the 0.1.0 service runs under that NSSM, not the pinned one.
   claims, and a real Azure AI Gateway.
 - A refused refresh token with `auto_interactive_login = false` (401 `login_required`),
   or with the broker or browser flow, where the sign-in the agent starts is a window the
-  user can complete; a device code abandoned for its full Entra ID lifetime of 15 minutes.
+  user can complete; a device code left for its full Entra ID lifetime of 15 minutes.
 - Two or more users logged on interactively at the same time (one agent per session), a
   console logon, a reconnected or disconnected session, signing in or out from the tray
-  menu, and a signed-in agent in a desktop session (the logon job signs nobody in).
+  menu (and its sign-in notification), and a signed-in agent in a desktop session (the logon job signs nobody in).
 - An agent the service must refuse because it runs under the wrong account (a squatted
   pipe name) on a real installation; the unit tests cover that with one account.
 - Custom `-InstallDir`, `-ProgramDataDir`, `-ListenPort`, `-WheelhouseDir`, the

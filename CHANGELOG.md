@@ -15,6 +15,20 @@
 - **`auth.enable_tray = false` had no effect.** The `agent` command passed "show the tray
   icon" to the agent whenever `--no-tray` was not given, so the setting was never read.
   The setting now decides; `--no-tray` still turns the icon off.
+- **The device code flow showed its code to nobody.** With `auth.auth_flow = "device_code"`
+  the code to enter was written only to the agent's log, and the agent the logon task
+  starts has no window and no log: `azure-ai-gatekeeper login` and the tray menu's sign-in
+  printed or showed nothing until the sign-in had ended, which it could not. A request
+  that found no usable token (for example after the sign-in service refused the refresh
+  token) started a device code sign-in nobody could see and kept the agent busy until the
+  code expired (15 minutes with Entra ID), so that user's requests got 504
+  `agent_timeout`. Now `login` prints the address and code at once and waits until the
+  sign-in has ended (exit 0 when signed in, 1 when it failed or the code expired, 130 on
+  Ctrl+C); the tray menu shows them as a notification and updates its icon when the
+  sign-in ends; and a request never starts a device code sign-in: it gets 401
+  `login_required` at once, telling the user to run `login`. Token requests are served
+  while a sign-in waits for its code, and signing out cancels a waiting sign-in. The
+  `status` answer has `login_pending`, and `last_login_error` after a failed sign-in.
 
 ### Tests and CI
 
@@ -28,9 +42,10 @@
   authority on a loopback address is shown to be refused by MSAL.
 - **Token lifetime.** The install job also lets a short-lived token expire (the next
   request carries a new token from a silent refresh token grant) and has the sign-in
-  service refuse the refresh token: the client gets 504 `agent_timeout` at the service's
-  deadline with nothing forwarded, other users are served, and `azure-ai-gatekeeper login`
-  restores service without restarting the agent or the service.
+  service refuse the refresh token: the client gets 401 `login_required` at once with
+  nothing forwarded and no device code started by the agent, other users are served, a
+  `login` whose code nobody enters exits with 1 when the code expires, and
+  `azure-ai-gatekeeper login` restores service without restarting the agent or the service.
 - **Logon task.** A new job logs a standard user on through Remote Desktop from the runner
   to itself and checks that the logon task, not the job, started the agent in that
   session, that a process in the session reaches it through the service, that its tray

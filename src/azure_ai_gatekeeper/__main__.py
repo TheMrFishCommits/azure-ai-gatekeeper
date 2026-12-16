@@ -7,12 +7,14 @@ import http.client
 import json
 import logging
 import sys
+import time
+from typing import Any
 
 from . import __version__
-from .config import ConfigError, ConfigTrustError, load_trusted_config
+from .config import AppConfig, ConfigError, ConfigTrustError, load_trusted_config
 from .logsafe import install_log_protection
 from .pipe_ipc import PipeNotAvailableError, PipeTimeoutError, call_user_agent_pipe
-from .win_security import get_current_process_identity
+from .win_security import ProcessIdentity, get_current_process_identity
 
 
 def _configure_logging(level_name: str) -> None:
@@ -46,17 +48,23 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_pipe_action(args: argparse.Namespace, action: str) -> int:
-    cfg = load_trusted_config(args.config)
-    me = get_current_process_identity()
+# How often `login` asks the agent whether a device code sign-in has ended, and
+# how long past the code's lifetime it keeps asking.
+_LOGIN_POLL_SECONDS = 3.0
+_LOGIN_DEADLINE_MARGIN_SECONDS = 15.0
+
+
+def _ask_agent(cfg: AppConfig, me: ProcessIdentity, action: str) -> dict[str, Any] | None:
+    """One request to the user's agent; prints why and returns None if it fails."""
     try:
-        resp = call_user_agent_pipe(
+        resp: dict[str, Any] = call_user_agent_pipe(
             cfg.proxy.pipe_prefix,
             me.sid,
             {"action": action},
             wait_timeout_ms=cfg.proxy.pipe_wait_timeout_ms,
             io_timeout_seconds=cfg.proxy.token_request_timeout_seconds,
         )
+        return resp
     except PipeNotAvailableError:
         print(
             f"Auth agent is not running for your Windows session ({me.username}).\n"
@@ -64,10 +72,53 @@ def _cmd_pipe_action(args: argparse.Namespace, action: str) -> int:
             "release folder to start it now.",
             file=sys.stderr,
         )
-        return 1
     except PipeTimeoutError:
         print("Auth agent did not answer in time.", file=sys.stderr)
+    return None
+
+
+def _wait_for_device_code_login(cfg: AppConfig, me: ProcessIdentity, resp: dict[str, Any]) -> int:
+    """Show the device code at once, then wait for the agent to finish the sign-in."""
+    message = resp.get("message") or (
+        f"To sign in, open {resp.get('verification_uri')} and enter the code {resp.get('user_code')}."
+    )
+    print(message, flush=True)
+    print("Waiting for the sign-in to finish (Ctrl+C stops waiting)...", flush=True)
+    try:
+        expires_in = float(resp.get("expires_in") or 900)
+    except (TypeError, ValueError):
+        expires_in = 900.0
+    deadline = time.monotonic() + expires_in + _LOGIN_DEADLINE_MARGIN_SECONDS
+    try:
+        while True:
+            time.sleep(_LOGIN_POLL_SECONDS)
+            status = _ask_agent(cfg, me, "status")
+            if status is None:
+                return 1
+            if not status.get("login_pending"):
+                error = status.get("last_login_error")
+                if error:
+                    code = status.get("last_login_error_code")
+                    print(json.dumps({"ok": False, "error": error, "error_code": code}, indent=2))
+                    return 1
+                print(json.dumps(status, indent=2))
+                return 0 if status.get("signed_in") else 1
+            if time.monotonic() > deadline:
+                print("The sign-in did not finish before its code expired.", file=sys.stderr)
+                return 1
+    except KeyboardInterrupt:
+        print("Stopped waiting; the code stays valid until it expires.", file=sys.stderr)
+        return 130
+
+
+def _cmd_pipe_action(args: argparse.Namespace, action: str) -> int:
+    cfg = load_trusted_config(args.config)
+    me = get_current_process_identity()
+    resp = _ask_agent(cfg, me, action)
+    if resp is None:
         return 1
+    if action == "login" and resp.get("ok") and resp.get("pending"):
+        return _wait_for_device_code_login(cfg, me, resp)
     print(json.dumps(resp, indent=2))
     return 0 if resp.get("ok") else 1
 
@@ -108,7 +159,10 @@ def main(argv: list[str] | None = None) -> int:
     p_agent.add_argument("--no-tray", action="store_true", help="Disable Windows system tray icon")
 
     sub.add_parser("status", help="Query your running per-user auth agent status")
-    sub.add_parser("login", help="Trigger interactive Microsoft sign-in in your session agent")
+    sub.add_parser(
+        "login",
+        help="Sign in to Microsoft through your session agent (device code flow: shows the code, then waits)",
+    )
     sub.add_parser("logout", help="Sign out and wipe your DPAPI-encrypted MSAL token cache")
     sub.add_parser("whoami", help="Query /_proxy/whoami through the localhost proxy service")
 
