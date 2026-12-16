@@ -46,6 +46,15 @@
 - **Logging.** Keys and tokens are masked on every log handler; request targets are logged
   without their query string.
 
+### Fixes
+
+- **The agent starts without the sign-in service.** MSAL was set up when the agent
+  started, which contacts the sign-in service; if that failed (no network yet, or an
+  `auth.tenant_id` the sign-in service does not know) the agent exited, and callers were
+  told that no agent was running. MSAL is now set up on first use. A failure is answered
+  as `authority_unavailable` with the reason, `status` and `whoami` show the agent as
+  running and not signed in, and the next request after 30 seconds tries again.
+
 ### Installation
 
 - The installer writes the configuration without a byte-order mark, so a fresh install
@@ -97,6 +106,7 @@
   `client_timeout_seconds = 60`, `client_body_timeout_seconds = 300`,
   `max_connections_per_user = 64`, `max_connections = 512`, `max_requests_per_user = 16`.
   `token_request_timeout_seconds` is now enforced.
+- New agent error code `authority_unavailable` (passed on by the service with 401).
 - New error responses: 400 `invalid_path`, `invalid_request_target`, `bad_request_body`;
   403 `host_not_allowed`, `origin_not_allowed`; 408 `request_timeout`;
   413 `request_too_large`; 429 `too_many_connections`, `too_many_requests`;
@@ -122,6 +132,14 @@
 - CI builds the wheel, installs it into clean environments from the lock file, runs the
   tests against the installed package, audits the lock file, and parse-checks every script
   under Windows PowerShell 5.1 and PowerShell 7.
+- A CI job runs the installer, the LocalSystem service, an agent under a standard user
+  account and the uninstaller for real on a hosted runner, with made-up identifiers, a
+  stand-in gateway on loopback and no sign-in. It checks the installed service, folders,
+  access lists and logon task; that the service identifies callers under three accounts
+  and reaches the standard user's agent; that other accounts cannot use or open that
+  agent; the request gates; and what the default uninstall and `-Purge` remove and keep.
+  The logon trigger, interactive sessions, sign-in and a forwarded request on an
+  installed system are not part of it (see `docs/EDGE_CASES.md`).
 
 ## 0.1.0
 

@@ -13,6 +13,10 @@ Conventions used in the tables:
   is left.
 - "Parse-checked" means the script is checked for syntax in CI but that step has not been
   run for real.
+- "Install job" refers to the `install-e2e` job in `.github/workflows/ci.yml`, which runs
+  the installer, the service, an agent under a standard user account and the uninstaller
+  on a hosted runner. What it does and does not exercise is listed at the end of this
+  document.
 - Everything is described at design level.
 
 One service, running as LocalSystem, listens on loopback for every user of the host. For
@@ -50,9 +54,10 @@ shared service.
 | Accepting a connection on the agent's pipe fails | A client that connected and left before it was accepted is normal: the instance is reset and listens again. Any other failure, or 50 failures in a row, is logged as a warning; the agent then waits (longer each time, at most one second) and replaces the instance, creating the new one before it closes the old one, so the loop does not spin and the pipe name stays in existence. If no worker thread can be started for an accepted client, that is logged as an error and the client stays queued: the next free worker serves it, closes its instance and returns its slot, exactly once. | `pipe_ipc.UserNamedPipeServer._serve_loop` | `test_persistent_connect_error_warns_backs_off_and_recovers`, `test_client_left_fifty_times_in_a_row_warns_and_replaces_the_instance`, `test_other_error_after_a_client_left_is_reported_at_once`, `test_worker_start_failure_leaves_the_queued_client_to_its_worker` |
 | The agent is stopped just as its accept loop is about to listen again | Stopping repeats its wake-up connection every 50 ms (for at most 3 s) until the accept loop has exited, because a single attempt can arrive while no instance is listening and be missed. This also holds when the loop runs in the caller's thread (`serve_forever`) and is stopped from another thread. | `pipe_ipc.UserNamedPipeServer.stop` | `test_stop_right_after_a_client_left_ends_the_accept_thread`, `test_stop_from_another_thread_ends_serve_forever` |
 | A client of the agent's pipe connects and sends nothing, or gives up while waiting to be served | The agent's side of the pipe has no read deadline, and a request that was already sent is still handled after its caller has gone. Only the user's own processes and SYSTEM can connect, and the service bounds its own wait, so this affects only that user's agent. | - | **Limit** |
-| That decision is an inference, not a proof | The agent cannot read the service's token over the current protocol. The conditions above are enforced by the kernel, but they do not name the service. The exchange between a real SYSTEM service and a standard user's agent has not been exercised by a test (it needs two accounts). | - | **Limit** |
+| That decision is an inference, not a proof | The agent cannot read the service's token over the current protocol. The conditions above are enforced by the kernel, but they do not name the service. The install job exercises the accepting case: the installed service, running as SYSTEM, is accepted by an agent running as a standard user, and that agent's log names its client as SYSTEM. The refusing cases are covered by the unit tests only. | - | **Limit**; install job (accepting case) |
 | Another process creates a pipe with the agent's name first | The agent fails to start (it requires to be the first instance), so the situation is noticed. Requests for that user fail rather than being answered by the wrong party's token, since the service only accepts token-shaped replies and the token is useless for another identity. Service for that user is denied until the squatter is gone. | `pipe_ipc` | `test_duplicate_first_instance_blocked`; **Limit** (denial of service) |
-| The agent is not running | 401 with a message that says so. | `proxy_service._fetch_user_jwt` | `test_agent_stopped_returns_clear_401` |
+| The agent is not running | 401 with a message that says so. | `proxy_service._fetch_user_jwt` | `test_agent_stopped_returns_clear_401`; install job (two accounts without an agent, while another user's agent runs) |
+| The agent starts while the sign-in service cannot be reached, or `auth.tenant_id` names a tenant the sign-in service does not know | The agent starts and serves its pipe. MSAL is set up on first use, not at start; a failure is answered as `authority_unavailable` with the reason (bounded in length), shown by `status` and `whoami` as not signed in, remembered for 30 seconds so that a burst of requests does not repeat the failing call, and then tried again. The request gets 401 with that reason instead of "agent not running". | `msal_auth.MsalTokenProvider._ensure_app` | `tests/test_msal_auth.py`; install job (made-up tenant) |
 | The agent does not answer (a sign-in window is open, or it hangs) | The service's pipe exchange has a deadline (`token_request_timeout_seconds`); on expiry the request gets 504 and nothing is forwarded. | `pipe_ipc._overlapped_transfer` | `test_slow_agent_times_out_and_fast_agent_still_answers`, `test_agent_timeout_becomes_a_504_and_nothing_is_forwarded` |
 | The agent answers with something that is not a token, or a broken frame | 502; the value is never placed in a header. | `proxy_service._fetch_user_jwt` | `test_token_that_is_not_token_shaped_is_never_forwarded`, `test_broken_agent_reply_becomes_a_502` |
 | Health and identity endpoints are called | They never return tokens. The health endpoint is answered before the identity check (the installer and monitors rely on it) but behind the `Host` and `Origin` gates; it reports version and upstream address to any local caller. | `proxy_service` | `test_health_and_whoami_never_leak_tokens`; **Limit** (information only) |
@@ -125,16 +130,106 @@ folders; the scripts as a whole are parse-checked, not run, in CI.
 | The data folder is not in the default location and a user runs the self-check script | The installer records the config path in the program folder and the script passes it on every command. | `Write-GkConfigPointer`, `Check-MyProxy.cmd` | helper self-test |
 | `python` or `nssm` on `PATH` is in a location a standard user can write | Not used and not executed; the reasons are printed. A candidate must be on a local fixed drive, not reached through a link, owned by SYSTEM, Administrators or TrustedInstaller, and not writable by others, and the same holds for every parent folder. | `Get-GkPathTrustProblems` | helper self-test |
 | Packages for the service come from a mutable package index | The service environment contains the project wheel and no third-party package. The agent environment installs from a lock file with hashes. Both live in the protected program folder and run with Python's isolated mode. | installer, `requirements/agent.txt` | CI lock and wheel steps |
-| The NSSM binary is replaced | Its SHA-256 is printed, can be pinned with `-NssmSha256`, and the copy placed in the program folder is checked again. | installer | parse-checked |
-| The service does not come up after install | The install fails instead of reporting success. | installer | parse-checked |
-| Uninstall | Removes the logon task, running agents, the service and the program folder; keeps config, logs and token caches unless `-Purge` is given, and prints what was removed and kept. `-Purge` deletes a data folder only if it carries the marker file and has a trusted owner. A cache folder that is a link is skipped, never followed. | `scripts/uninstall.ps1`, `Remove-GkUserCache` | helper self-test |
+| The NSSM binary is replaced | Its SHA-256 is printed, can be pinned with `-NssmSha256`, and the copy placed in the program folder is checked again. | installer | install job (matching hash only; the refusal of a mismatch is in the helper self-test) |
+| The service does not come up after install | The install fails instead of reporting success. | installer | parse-checked (the install job only sees the service come up) |
+| Uninstall | Removes the logon task, running agents, the service and the program folder; keeps config, logs and token caches unless `-Purge` is given, and prints what was removed and kept. `-Purge` deletes a data folder only if it carries the marker file and has a trusted owner. A cache folder that is a link is skipped, never followed. | `scripts/uninstall.ps1`, `Remove-GkUserCache` | helper self-test; install job (default, then `-Purge`, then again with nothing installed) |
 | Uninstall cannot reach everything | Not removed: caches of profiles not on the machine or in a custom cache folder, Windows sign-in broker state, packages an earlier release installed into a machine-wide Python. | - | **Limit** |
 | The executables and scripts are downloaded and run | They are not code-signed. | - | **Limit** |
 
-## What azure-ai-gatekeeper has not been tested against
+## What has been run for real, and what has not
 
-The installer, uninstaller and logon-task scripts have not been run end to end. Nothing has
-been exercised against a real Entra ID tenant, a real Azure AI Gateway, or two real users
-on one session host - in particular the exchange between the service running as SYSTEM
-and an agent running as a standard user. The native Windows-service wrapper (the alternative to NSSM) has no
-automated test.
+### The install job
+
+The `install-e2e` job in `.github/workflows/ci.yml` runs on a hosted Windows runner (an
+elevated, disposable machine) for every pull request and every push to `main`. It uses
+made-up tenant, client and scope identifiers and a made-up API key, a stand-in HTTPS
+gateway on loopback (`tests/e2e/standin_gateway.py`) with a certificate authority created
+in the job, and no sign-in. It does the following and fails if any check does not hold.
+
+1. **Inputs.** Builds the wheel. Copies the runner's Python to a folder under
+   `C:\Program Files` (the runner's own Python is in a folder standard users can write
+   to, which the installer refuses). Takes `nssm.exe` from a version-pinned package whose
+   embedded archive is compared with a pinned SHA-256 before anything is extracted, and
+   passes the SHA-256 of `nssm.exe` to the installer as `-NssmSha256`. Puts the release
+   (scripts, wheel, lock file, `tools\nssm.exe`) under `C:\Program Files`.
+2. **Install.** Runs `scripts\Install-AzureAIGatekeeper.ps1` under Windows PowerShell 5.1
+   with the parameters shown in the README, plus `-PythonExe`. Then reads back: the
+   service exists, starts automatically, runs as LocalSystem through the private NSSM copy
+   with the documented command line, its process runs as SYSTEM in session 0, the port is
+   listened on at `127.0.0.1` and `::1` only, the health endpoint answers with the wheel's
+   version and the configured gateway, the program folder has the documented layout (the
+   service environment holds this package and nothing else), owner and access entries of
+   the program folder, the data folder, `config.toml`, `logs\` and the marker file are
+   exactly as documented, the configuration has no byte-order mark, and the logon task has
+   the documented group, run level, trigger, instance policy and command line.
+3. **Configuration edit and reinstall.** An administrator edit adds `proxy.ca_bundle`; the
+   service restarts with it, and the TLS context the installed service builds accepts the
+   stand-in's certificate with the bundle and refuses it without. The installer is then
+   run again without settings: the previous service is removed, the existing
+   configuration is kept byte for byte, and every check of step 2 holds again.
+4. **Callers.** Creates two local accounts that are members of Users only (random
+   passwords that are never printed) and runs a probe (`tests/e2e/probe_client.py`) as
+   each of them and as the runner's administrator. Without any agent: the service
+   identifies each caller by its own SID, over IPv4 and IPv6, and answers
+   `agent_not_running`. As a standard user: `config.toml` can be read; the data folder
+   cannot be listed or written, logs and marker cannot be read, and nothing in the program
+   folder can be changed.
+5. **Service and agent under different accounts.** Starts the agent as the first standard
+   user with the program and arguments of the logon task. The service (SYSTEM) then
+   reaches that user's agent over the user's pipe, the agent accepts it, and the agent's
+   own answer comes back: `whoami` reports the agent as connected and not signed in, and a
+   request with an API key gets 401 `authority_unavailable` (the made-up tenant is not
+   known to the sign-in service) instead of `agent_not_running`. The agent's debug log
+   names its client as `NT AUTHORITY\SYSTEM` for the service's requests and as the user
+   for the user's own `status` command. `Check-MyProxy.cmd` run as that user shows the
+   same. Meanwhile the second standard user and the administrator still get
+   `agent_not_running`, and the second user is denied when opening the first user's pipe.
+   For every account: a foreign `Host` header, a web-page `Origin`, a cross-site request
+   and a `..` path segment are refused with their documented codes, and a request without
+   an API key is refused before the agent is asked.
+6. **Logs and gateway.** The service log shows the refused requests, no traceback and no
+   pipe security alert; neither it nor the agent log contains the API key the probes
+   sent. The stand-in gateway received no forwarded request.
+7. **Uninstall.** Runs the copy of `uninstall.ps1` in the program folder while an agent is
+   running: service, logon task, agent processes, pipe and program folder are gone;
+   `config.toml` (unchanged), the logs, the marker and a placeholder file in the user's
+   token cache folder are kept. Then runs `uninstall.ps1 -Purge` from the release folder:
+   the data folder and that cache folder are gone, and ProgramData, the rest of the
+   profile, the release folder and Python are untouched. A third run, with nothing
+   installed, exits with 0.
+
+### Where the install job differs from a real deployment
+
+- **The agent is not started by the logon task.** The task is registered and its
+  definition is checked, but its "at logon" trigger never fires: a hosted runner cannot
+  log a second account on interactively. A separate task starts the same program with the
+  same arguments as the standard user, who is not logged on, so the agent runs in
+  session 0 without a desktop instead of in a user's desktop session. The tray icon and
+  everything else that needs a desktop is not exercised.
+- **Nobody signs in.** The agent's one contact with the outside is the anonymous metadata
+  request MSAL makes for the made-up tenant, which the sign-in service answers with an
+  error. No token exists, so no request is forwarded: header rewriting, streaming, the
+  retry after a 401 from the gateway and the token cache are covered by the unit and
+  integration tests only, with a stand-in token provider.
+- **Python is a copy** of the runner's installation, not a machine-wide installation made
+  by the Python installer, and it is passed with `-PythonExe`.
+- **The `.cmd` wrappers for installing and uninstalling are not run** (they ask for
+  elevation and keep a window open); the scripts they start are run directly.
+- **One runner image.** Windows Server as provided by the hosted runner, Windows
+  PowerShell 5.1 for the scripts, one Python version, default folders and default port.
+
+### Not exercised anywhere
+
+- A real Entra ID tenant, a real sign-in (broker, browser or device code), and a real
+  Azure AI Gateway.
+- A session host with users logged on through Remote Desktop: the logon trigger, one
+  agent per session, the tray icon, and two interactive users at the same time.
+- An agent the service must refuse because it runs under the wrong account (a squatted
+  pipe name) on a real installation; the unit tests cover that with one account.
+- Custom `-InstallDir`, `-ProgramDataDir`, `-ListenPort`, `-WheelhouseDir`, the
+  interactive prompts of the installer, and upgrading from an earlier release's layout.
+- Installer failure paths on a real machine (untrusted inputs, a data folder that must be
+  moved aside, a service that does not come up); their helpers are covered by the helper
+  self-test.
+- The native Windows-service wrapper (the alternative to NSSM), which has no automated
+  test.

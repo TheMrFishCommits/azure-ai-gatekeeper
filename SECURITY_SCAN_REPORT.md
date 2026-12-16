@@ -23,26 +23,35 @@ All jobs run on `windows-latest`.
 | Lock file installs with hashes | *Create agent environment from the lock file* | `requirements/agent.txt` | Every pinned dependency installs with `pip --require-hashes --only-binary :all:` on each Python version in the matrix, `pip check` is clean, and MSAL, the broker runtime and the tray libraries import. |
 | Service environment content | *Create service environment* | the built wheel | An environment created the way the installer creates the service environment contains this package and nothing else, and the package starts in it. |
 | Tests against the installed wheel | *Run the test suite against the installed wheel* (service and agent environment) | `tests/` | The tests pass against the package as installed from the built wheel (the interpreter runs in isolated mode, so the source tree is not importable). |
+| Install, run and uninstall for real | job *End-to-end install, service and agent (real runner)* | `scripts/Install-AzureAIGatekeeper.ps1`, `scripts/install-agent-logon-task.ps1`, `scripts/uninstall.ps1`, the installed service and agent, `Check-MyProxy.cmd`, with the scaffolding in `tests/e2e/` | On the runner: the installer leaves the documented service, folders, access lists and logon task, twice (new configuration, then kept configuration); the LocalSystem service identifies three accounts by SID; it reaches the agent of a standard user and passes on that agent's answer, while accounts without an agent are told so and cannot open that agent's pipe; the `Host`, `Origin` and path gates refuse; the default uninstall and `-Purge` remove and keep what is documented. Made-up identifiers, a stand-in gateway on loopback, no sign-in. The steps, and how the job differs from a real deployment, are listed in [docs/EDGE_CASES.md](docs/EDGE_CASES.md#what-has-been-run-for-real-and-what-has-not). |
 
 ## What CI does not cover
 
-- **The installer and uninstaller are not executed.** They need administrator rights and
-  change services, scheduled tasks and machine-wide folders. Their helper functions are
-  tested as described above; the end-to-end flow (service registration through NSSM, the
-  logon task, permissions under `C:\ProgramData` and `C:\Program Files`, the health check)
-  is only syntax-checked.
-- **No multi-user test.** CI runs as a single account. The tests exercise caller
-  identification, the named pipe and the proxy with one user; refusal of a *different*
-  user is not demonstrated by an automated test.
+- **The installer and uninstaller run on one configuration only**: default folders and
+  port, Windows PowerShell 5.1, one Python version, the success path. Their failure paths
+  and other parameters are covered by the helper self-test or not at all, and the `.cmd`
+  wrappers are not run.
+- **The logon trigger never fires.** The logon task's definition is checked, but the agent
+  in the install job is started by a separate task with the same command line, for a
+  standard user who is not logged on. No interactive session, no tray icon, no Remote
+  Desktop.
+- **Two accounts, but no forwarded request.** The install job shows which account the
+  service takes a caller for, and that one account cannot use or open another account's
+  agent. Because nobody signs in, no request reaches the stand-in gateway; forwarding is
+  exercised by the unit and integration tests, which run as a single account.
 - **Some tests can be skipped by the environment** (for example when IPv6 loopback is not
   available, or when the process runs at low integrity). Check the run log for skips.
 - **MSAL sign-in is not exercised.** The tests use a stand-in token provider. CI verifies
-  only that the locked MSAL packages install and import.
+  that the locked MSAL packages install and import, and, in the install job, that the
+  agent reports a tenant the sign-in service does not know instead of failing to start.
+  That is the job's one contact with the sign-in service: an anonymous metadata request
+  for a made-up tenant.
 - **No secret scanner and no PowerShell static analyser** run in CI. PowerShell scripts
   are syntax-checked and their helpers self-tested, nothing more.
 - **CI tools are not version-pinned.** Bandit, Ruff, Mypy, build and pip-audit are installed
   at their current release; the versions used are printed by the *Install scanners and
-  build tools* step of each run.
+  build tools* step of each run. The install job pins NSSM by package version and SHA-256;
+  the runner image and its Python are whatever the hosted runner provides.
 - **pip-audit reflects advisories known on the day of the run** and audits the lock file
   only, not the Python installation or Windows.
 
