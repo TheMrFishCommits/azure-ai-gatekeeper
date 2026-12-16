@@ -221,7 +221,7 @@ function New-E2EStandardUser {
     param(
         [Parameter(Mandatory = $true)][string]$UserName,
         [Parameter(Mandatory = $true)][string]$Password,
-        [string]$Description = 'Throw-away account of the end-to-end install test'
+        [string]$Description = 'End-to-end install test (throw-away)'
     )
     $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
     $user = New-LocalUser -Name $UserName -Password $secure -PasswordNeverExpires -AccountNeverExpires `

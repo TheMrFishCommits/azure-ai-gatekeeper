@@ -65,6 +65,9 @@ retry_on_upstream_401 = true
 # or the Windows certificate store.
 verify_tls = true
 # Optional custom CA bundle PEM path (leave blank to use Windows certificate store):
+# Keep the file where only administrators can write and every user can read, for example
+# under C:\Program Files: each user's agent checks its permissions too and refuses a
+# file it cannot inspect, so a file inside the data folder (closed to users) will not do.
 ca_bundle = ""
 # Optional corporate outbound proxy URL (e.g. "http://proxy.corp.local:8080").
 # Leave blank to respect HTTPS_PROXY / HTTP_PROXY environment variables.

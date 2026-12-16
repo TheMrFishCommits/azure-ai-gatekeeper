@@ -204,8 +204,8 @@ jobs:
       NSSM_PACKAGE_VERSION: '2.24.101.20180116'
       NSSM_ZIP_NAME: 'nssm-2.24-101-g897c7ad.zip'
       NSSM_ZIP_SHA256: '99f5045fffbffb745d67fe3a065a953c4a3d9c253b868892d9b685b0ee7d07b8'
-      # SHA-256 of win64\nssm.exe inside that archive (empty: not compared, only printed).
-      NSSM_EXE_SHA256: ''
+      # SHA-256 of win64\nssm.exe inside that archive; also given to the installer as -NssmSha256.
+      NSSM_EXE_SHA256: 'eee9c44c29c2be011f1f1e43bb8c3fca888cb81053022ec5a0060035de16d848'
 
     steps:
       - name: Checkout repository
