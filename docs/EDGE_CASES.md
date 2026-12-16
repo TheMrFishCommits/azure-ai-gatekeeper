@@ -17,7 +17,8 @@ Conventions used in the tables:
   the installer, the service, agents under two standard user accounts (signed in to a
   stand-in sign-in service) and the uninstaller on a hosted runner. "Upgrade job" refers
   to the `upgrade-e2e` job, which installs 0.1.0 and runs the current installer over it.
-  What they do and do not exercise is listed at the end of this document.
+  The logon job (`logon-e2e`) and the sessions job (`sessions-e2e`) log users on through
+  Remote Desktop. What they do and do not exercise is listed at the end of this document.
 - Everything is described at design level.
 
 One service, running as LocalSystem, listens on loopback for every user of the host. For
@@ -271,7 +272,7 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
   starts the same program with the same arguments as the standard user, who is not logged
   on, so the agent runs in session 0 without a desktop instead of in a user's desktop
   session. The logon job (below) fires the trigger with a real Remote Desktop logon, but
-  signs nobody in.
+  signs nobody in; the sessions job does both, for two users at once.
 - **The sign-in service and the gateway are stand-ins.** The sign-in service answers
   under `login.microsoftonline.us` because the runner's hosts file says so, approves
   device codes without anyone signing in (except those the job tells it to leave
@@ -303,7 +304,8 @@ product as the install job does (made-up identifiers, no stand-ins), then:
 1. **A Remote Desktop logon.** Creates a local account that is a member of Users and
    Remote Desktop Users only (random password, never printed; no "log on as a batch job"
    right), switches Remote Desktop on, stores the account's credential for
-   `TERMSRV/127.0.0.2` with `cmdkey`, lets the client use a saved credential with NTLM
+   `TERMSRV/127.0.0.2` in the runner account's credential store (through `CredWrite`, so
+   the password is on no command line), lets the client use a saved credential with NTLM
    (a workgroup machine has no Kerberos) and accept the server's self-signed certificate,
    and runs `mstsc.exe /v:127.0.0.2` from the runner's own desktop session. Windows performs
    the whole interactive logon: a session on an `RDP-Tcp` window station is active for the
@@ -334,6 +336,86 @@ Where it differs from a deployment: Remote Desktop to the machine itself from th
 console session, one user, nobody signs in (the tray menu and its sign-in are not used),
 and Remote Desktop, Task Scheduler's operational log and the saved-credential policy are
 switched on by the job.
+
+### The sessions job
+
+The `sessions-e2e` job logs two users on at the same time and disconnects and reconnects
+one of them. It installs the product as the logon job does, starts the stand-in gateway
+and sign-in service of the install job, and makes the administrator's edits of
+`config.toml` (`ca_bundle`, the stand-in authority, the device code flow) before anybody
+logs on, so the agents the logon task starts use them. Then:
+
+1. **Two Remote Desktop sessions at once.** Two local accounts, members of Users and
+   Remote Desktop Users only, each with a saved credential for its own loopback address
+   (`TERMSRV/127.0.0.2`, `TERMSRV/127.0.0.3`), and one `mstsc.exe` per account. Both
+   sessions are active at the same time on `RDP-Tcp` window stations, with Explorer
+   running as each account and a RemoteInteractive (type 10) logon of each in the Security
+   log. Windows Server without Remote Desktop Services allows two connected sessions and
+   counts the runner's own console session as one: with it and the first user's session
+   connected, the second user got "There are too many users signed in" and a list of
+   sessions to disconnect, and the session ended about 30 seconds later. Disconnected
+   sessions do not count. Disconnecting the runner's session alone did not help: the
+   image logs the runner account on automatically, which put that session straight back
+   on the console. So the job switches automatic logon off, disconnects the runner's
+   session (its processes, the job's step and the first client included, keep running;
+   the console gets a new session without a user), checks that the first user's session is still
+   active, and then logs the second user on.
+2. **One agent per session.** For each user: the agent's pipe exists and the two names
+   differ; the agent processes run as that user, in that user's session, were started
+   after the logons began, and form one tree (launcher and interpreter) whose launcher is
+   the process Task Scheduler created for the logon task (event 129); the task was
+   launched once per user because that user logged on (event 119), never by hand. No
+   other agent runs.
+3. **Before anyone signs in**, a process in each session (a "run only when the user is
+   logged on" task) runs the probe: the service identifies the caller by that user's SID,
+   in that session, and reaches an agent that answers with the device code flow and is not
+   signed in; requests get 401 `login_required` (the agent's own answer, not
+   `agent_not_running`). Opening the other user's agent pipe directly is refused (access
+   denied), in both directions. Each user's own `status` names that user and session.
+4. **Each user signs in from inside their own session** with `azure-ai-gatekeeper login`:
+   each command shows its own code, ends signed in, and the two users get two different
+   identities and an encrypted token cache in their own profiles. The agents are still
+   the ones the logon task started.
+5. **Requests from both sessions at once.** A client in each session sends 25 requests;
+   the two bursts overlap in time. For each: the service identified the caller as that
+   user in that session and reached the agent signed in as that user's identity; every
+   request was answered 200; every request the gateway received from that session carried
+   exactly one bearer token, one the stand-in issued to that user's identity and never the
+   other's; every forwarded request came from one of the two sessions; the service logged
+   the requests under each user's SID and raised no pipe security alert.
+6. **Disconnect.** A client started in the first user's session before the disconnection
+   asks the service who it is and sends a request every two seconds. The session is
+   disconnected (`WTSDisconnectSession`, what `tsdiscon` does) and its client closed: the
+   session stays logged on as Disconnected, the other session stays active, the agent
+   processes (the same IDs) and the pipe remain, and the client keeps running. Five or more
+   rounds sent while the session was disconnected were each identified as that user in
+   that session, reached the agent signed in as that user's identity, and reached the
+   gateway with that user's token (200). The other user is served meanwhile.
+7. **Reconnect.** `mstsc.exe` with the same saved credential: the same session ID comes
+   back active (the Local Session Manager logs a reconnection, event 25) and the user has
+   one session. Twenty seconds later the agent processes are the same IDs, still one agent,
+   still in that session, and Task Scheduler has logged nothing for the logon task since
+   the reconnection began (its at-logon trigger fired once for this user in all). The
+   client started before the disconnection still sends requests; a new process in the
+   reconnected session is identified as the user and served with that user's token. Every
+   round of that client (connected, disconnected, reconnected; about 20) was served for
+   that user's identity, and no request from that user ever reached the gateway with
+   another identity's token.
+8. **Logoff.** Both sessions are logged off: the sessions, both users' agents and both
+   pipes are gone.
+9. No token, refresh token or device code the stand-in issued appears in the service logs,
+   the configuration, the clients' output, the stand-ins' records or (in plain text) the
+   two encrypted token caches.
+
+Where it differs from a deployment: as in the logon job (Remote Desktop to the machine
+itself, settings switched on by the job), plus the install job's stand-ins. The agents the
+logon task starts trust the stand-in through `REQUESTS_CA_BUNDLE`, which the job sets for
+the machine before anyone logs on (the install job sets it in its agent tasks' command
+file instead) and removes at the end. The runner's own session is disconnected and
+automatic logon switched off, which a deployment would not do; there, a console user would
+take one of the two connections Windows Server allows without Remote Desktop Services. The
+disconnection is made by an administrator (`WTSDisconnectSession`) and the client is then
+closed, not by a network failure or an idle time limit.
 
 ### The upgrade job
 
@@ -388,9 +470,13 @@ Chocolatey), so the 0.1.0 service runs under that NSSM, not the pinned one.
 - A refused refresh token with `auto_interactive_login = false` (401 `login_required`),
   or with the broker or browser flow, where the sign-in the agent starts is a window the
   user can complete; a device code left for its full Entra ID lifetime of 15 minutes.
-- Two or more users logged on interactively at the same time (one agent per session), a
-  console logon, a reconnected or disconnected session, signing in or out from the tray
-  menu (and its sign-in notification), and a signed-in agent in a desktop session (the logon job signs nobody in).
+- More than two users logged on interactively at the same time (that needs Remote Desktop
+  Services), a console logon, one user with two sessions at once (Windows restricts each
+  user to one session by default; the agent's pipe name is per user, and a second agent
+  of the same user fails to create it, by design of `FILE_FLAG_FIRST_PIPE_INSTANCE`), a session disconnected by a network failure or an
+  idle time limit, a reconnection from another client machine, a token that expires while
+  its user's session is disconnected, and signing in or out from the tray menu (and its
+  sign-in notification).
 - An agent the service must refuse because it runs under the wrong account (a squatted
   pipe name) on a real installation; the unit tests cover that with one account.
 - Custom `-InstallDir`, `-ProgramDataDir`, `-ListenPort`, `-WheelhouseDir`, the

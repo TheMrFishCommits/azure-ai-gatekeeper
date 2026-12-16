@@ -662,6 +662,9 @@ namespace GkE2E
         [DllImport("wtsapi32.dll", SetLastError = true)]
         private static extern bool WTSLogoffSession(IntPtr server, int sessionId, bool wait);
 
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSDisconnectSession(IntPtr server, int sessionId, bool wait);
+
         private static readonly string[] States = { "Active", "Connected", "ConnectQuery", "Shadow", "Disconnected", "Idle", "Listen", "Reset", "Down", "Init" };
 
         private static string Query(int sessionId, int infoClass)
@@ -704,6 +707,61 @@ namespace GkE2E
         {
             return WTSLogoffSession(IntPtr.Zero, sessionId, true);
         }
+
+        public static bool Disconnect(int sessionId, bool wait)
+        {
+            return WTSDisconnectSession(IntPtr.Zero, sessionId, wait);
+        }
+    }
+
+    public static class Cred
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CREDENTIAL
+        {
+            public int Flags;
+            public int Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public int CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public int Persist;
+            public int AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredWrite(ref CREDENTIAL credential, int flags);
+
+        // A generic credential (CRED_TYPE_GENERIC), kept for this machine
+        // (CRED_PERSIST_LOCAL_MACHINE): what "cmdkey /generic:<target>" stores, without the
+        // password on a command line.
+        public static void WriteGeneric(string target, string userName, string password)
+        {
+            byte[] blob = System.Text.Encoding.Unicode.GetBytes(password);
+            IntPtr buffer = Marshal.AllocHGlobal(blob.Length);
+            try
+            {
+                Marshal.Copy(blob, 0, buffer, blob.Length);
+                CREDENTIAL c = new CREDENTIAL();
+                c.Type = 1;
+                c.TargetName = target;
+                c.CredentialBlobSize = blob.Length;
+                c.CredentialBlob = buffer;
+                c.Persist = 2;
+                c.UserName = userName;
+                if (!CredWrite(ref c, 0)) { throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+            }
+            finally
+            {
+                Marshal.Copy(new byte[blob.Length], 0, buffer, blob.Length);
+                Array.Clear(blob, 0, blob.Length);
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
     }
 }
 '@
@@ -720,6 +778,176 @@ function Invoke-E2ELogoff {
     param([Parameter(Mandatory = $true)][int]$SessionId)
     Initialize-E2EWts
     return [GkE2E.Wts]::Logoff($SessionId)
+}
+
+function Invoke-E2EDisconnect {
+    <#
+    Disconnects a session (what tsdiscon does): it stays logged on, without a client, and
+    its processes keep running. -NoWait returns at once (for this process's own session).
+    #>
+    param([Parameter(Mandatory = $true)][int]$SessionId, [switch]$NoWait)
+    Initialize-E2EWts
+    return [GkE2E.Wts]::Disconnect($SessionId, -not $NoWait)
+}
+
+function Set-E2ERdpCredential {
+    <#
+    Stores the credential mstsc.exe uses for TERMSRV/<Address> in the runner account's
+    credential store, as "cmdkey /generic:TERMSRV/<Address>" does, but through CredWrite,
+    so that the password never appears on a command line. Remove it with
+    "cmdkey /delete:TERMSRV/<Address>".
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Address,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [Parameter(Mandatory = $true)][string]$Password
+    )
+    Initialize-E2EWts
+    [GkE2E.Cred]::WriteGeneric("TERMSRV/$Address", "$env:COMPUTERNAME\$UserName", $Password)
+}
+
+function Start-E2ERdpClient {
+    <#
+    Starts mstsc.exe /v:<Address> from this (the runner's) desktop session as <UserName>:
+    Default.rdp names the account and the client's user name hint for that address is
+    set, so the credential stored for TERMSRV/<Address> is used without a prompt.
+    Returns the mstsc.exe process.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Address, [Parameter(Mandatory = $true)][string]$UserName)
+    [void](Write-E2EDefaultRdpFile -UserName $UserName)
+    $hint = "HKCU:\Software\Microsoft\Terminal Server Client\Servers\$Address"
+    New-Item -Path $hint -Force | Out-Null
+    Set-ItemProperty -LiteralPath $hint -Name 'UsernameHint' -Value "$env:COMPUTERNAME\$UserName" -Type String
+    return (Start-Process -FilePath "$env:SystemRoot\System32\mstsc.exe" -ArgumentList "/v:$Address" -PassThru)
+}
+
+function Write-E2ERdpDiagnostics {
+    <# What explains a Remote Desktop logon that did not happen: client processes, sessions, failed logons, Remote Desktop events. #>
+    param([Parameter(Mandatory = $true)][datetime]$Since, [string]$Screenshot = '')
+    if ($Screenshot) { Save-E2EScreenshot -Path $Screenshot }
+    Get-Process -Name mstsc, CredentialUIBroker, consent -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "        process $($_.ProcessName) ($($_.Id)) session $($_.SessionId) window '$($_.MainWindowTitle)'" }
+    Write-E2ESessions -Label 'Sessions'
+    Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $Since } -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object {
+        $x = [xml]$_.ToXml(); $d = @{}; foreach ($e in @($x.Event.EventData.Data)) { $d[[string]$e.Name] = [string]$e.InnerText }
+        Write-Host "        failed logon: account $($d['TargetUserName']), type $($d['LogonType']), status $($d['Status']), sub-status $($d['SubStatus'])"
+    }
+    foreach ($log in @('Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational', 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational')) {
+        Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $Since } -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object {
+            $m = ($_.Message -replace '\s+', ' ')
+            Write-Host "        [$log $($_.Id) $($_.TimeCreated.ToString('HH:mm:ss'))] $($m.Substring(0, [Math]::Min(240, $m.Length)))"
+        }
+    }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $Since; Level = 1, 2, 3 } -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object {
+        $m = ($_.Message -replace '\s+', ' ')
+        Write-Host "        [Application $($_.ProviderName) $($_.Id) $($_.TimeCreated.ToString('HH:mm:ss'))] $($m.Substring(0, [Math]::Min(240, $m.Length)))"
+    }
+}
+
+function Write-E2ERdpSettings {
+    <# The Remote Desktop settings that limit sessions and connections (registry and policy), for the log. #>
+    $keys = @(
+        'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services')
+    $names = 'fDenyTSConnections|fSingleSessionPerUser|MaxInstanceCount|fInheritMaxSessionTime|MaxConnectionTime|MaxDisconnectionTime|MaxIdleTime|UserAuthentication|SecurityLayer|MaxSessions|fAllowToGetHelp|TSAppCompat|TSServerDrainMode|fEnableWinStation'
+    foreach ($key in $keys) {
+        $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $item) { Write-Host "        $key : (none)"; continue }
+        $values = @($item.PSObject.Properties | Where-Object { $_.Name -match "^($names)$" } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+        Write-Host "        $key : $($values -join ', ')"
+    }
+}
+
+function Wait-E2ERdpLogon {
+    <#
+    Waits until <UserName> has an active session, watching the mstsc.exe process that was
+    started for it: if that client exits first, says when and with which exit code, and
+    keeps a screenshot (screenshots are also kept 3 and 12 seconds after the start).
+    Returns the session or $null.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [int]$TimeoutSeconds = 150,
+        [string]$ScreenshotBase = ''
+    )
+    $started = Get-Date
+    $deadline = $started.AddSeconds($TimeoutSeconds)
+    $shots = @(3, 12)
+    $exitedAt = $null
+    while ((Get-Date) -lt $deadline) {
+        $s = @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $UserName -and $_.State -eq 'Active' }) | Select-Object -First 1
+        if ($s) { return $s }
+        $elapsed = ((Get-Date) - $started).TotalSeconds
+        if ($ScreenshotBase -and $shots.Count -gt 0 -and $elapsed -ge $shots[0]) {
+            Save-E2EScreenshot -Path ("{0}-{1}s.png" -f $ScreenshotBase, $shots[0])
+            $shots = @($shots | Select-Object -Skip 1)
+        }
+        if (-not $exitedAt -and $Client.HasExited) {
+            $exitedAt = Get-Date
+            Write-Host ("        mstsc.exe ({0}) exited after {1:N1} s with exit code {2}" -f $Client.Id, ($exitedAt - $started).TotalSeconds, $Client.ExitCode)
+            if ($ScreenshotBase) { Save-E2EScreenshot -Path "$ScreenshotBase-client-exited.png" }
+        }
+        # A client that has gone gets a little time for a session that is still being set up.
+        if ($exitedAt -and ((Get-Date) - $exitedAt).TotalSeconds -gt 15) { return $null }
+        Start-Sleep -Seconds 1
+    }
+    return $null
+}
+
+function Get-E2EDeskUsers {
+    <#
+    The two desktop users of the sessions job, from the job's environment: GK_USER_<k>,
+    GK_ADDR_<k>, and once known GK_SID_<k>, GK_SESSION_<k>, GK_ACCOUNT_<k> (k = A, B).
+    Run holds the parameters of Invoke-E2EAsUser for that user's "run only when the user
+    is logged on" task (gk-e2e-run-a / gk-e2e-run-b).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Work)
+    $result = [ordered]@{}
+    foreach ($k in @('A', 'B')) {
+        $other = 'A'
+        if ($k -eq 'A') { $other = 'B' }
+        $lower = $k.ToLowerInvariant()
+        $sid = [string][Environment]::GetEnvironmentVariable("GK_SID_$k")
+        $session = [string][Environment]::GetEnvironmentVariable("GK_SESSION_$k")
+        $sessionId = -1
+        if ($session) { $sessionId = [int]$session }
+        $result[$k] = [pscustomobject]@{
+            Key     = $k
+            Other   = $other
+            Name    = [string][Environment]::GetEnvironmentVariable("GK_USER_$k")
+            Address = [string][Environment]::GetEnvironmentVariable("GK_ADDR_$k")
+            Sid     = $sid
+            Session = $sessionId
+            Account = [string][Environment]::GetEnvironmentVariable("GK_ACCOUNT_$k")
+            Pipe    = "AzureAIGatekeeper-$sid"
+            Run     = @{ TaskName = "gk-e2e-run-$lower"; RunFile = "run-$lower.cmd"; ControlDir = "$Work\ctl"; OutDir = "$Work\out" }
+        }
+    }
+    return $result
+}
+
+function Get-E2EUserAgents {
+    <#
+    The agent processes of one account: all of them (Processes), their sorted IDs (Ids),
+    and the ones whose parent is not one of them (Roots: one per agent started, the
+    virtual environment's launcher, whose child is the interpreter).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    $all = @(Get-E2EGatekeeperProcesses -Command agent | Where-Object { $_.OwnerSid -eq $Sid })
+    $ids = @($all | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+    $roots = @($all | Where-Object { $ids -notcontains [int]$_.ParentProcessId })
+    return [pscustomobject]@{ Processes = $all; Ids = $ids; Roots = $roots }
+}
+
+function Read-E2EJsonFile {
+    <# A JSON file another process replaces now and then ($null if missing or unreadable after a few tries). #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    for ($i = 0; $i -lt 10; $i++) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        try { return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json) } catch { Start-Sleep -Milliseconds 200 }
+    }
+    return $null
 }
 
 function Write-E2ESessions {
@@ -1261,7 +1489,11 @@ function Get-E2EProbeCommandLine {
 }
 
 function Get-E2ESignedClientLine {
-    <# The command line that runs tests\e2e\signed_client.py --scenario single (one request). #>
+    <#
+    The command line that runs tests\e2e\signed_client.py; by default --scenario single
+    (one request). -Whoami adds the service's whoami answer; -StopFile, -IntervalSeconds
+    and -MaxSeconds are for -Scenario loop.
+    #>
     param(
         [Parameter(Mandatory = $true)][string]$PythonExe,
         [Parameter(Mandatory = $true)][string]$ClientScript,
@@ -1269,11 +1501,22 @@ function Get-E2ESignedClientLine {
         [Parameter(Mandatory = $true)][string]$ApiKey,
         [Parameter(Mandatory = $true)][string]$OutFile,
         [string]$Mode = '',
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        [ValidateSet('single', 'burst', 'full', 'loop')][string]$Scenario = 'single',
+        [int]$Count = 0,
+        [switch]$Whoami,
+        [string]$StopFile = '',
+        [double]$IntervalSeconds = 0,
+        [int]$MaxSeconds = 0
     )
-    $line = ('"{0}" -I "{1}" --port {2} --api-key {3} --out "{4}" --scenario single --timeout {5}' -f `
-            $PythonExe, $ClientScript, $Port, $ApiKey, $OutFile, $TimeoutSeconds)
+    $line = ('"{0}" -I "{1}" --port {2} --api-key {3} --out "{4}" --scenario {5} --timeout {6}' -f `
+            $PythonExe, $ClientScript, $Port, $ApiKey, $OutFile, $Scenario, $TimeoutSeconds)
     if ($Mode) { $line += " --mode $Mode" }
+    if ($Count -gt 0) { $line += " --count $Count" }
+    if ($Whoami) { $line += ' --whoami' }
+    if ($StopFile) { $line += " --stop-file `"$StopFile`"" }
+    if ($IntervalSeconds -gt 0) { $line += ' --interval ' + $IntervalSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+    if ($MaxSeconds -gt 0) { $line += " --max-seconds $MaxSeconds" }
     return $line
 }
 

@@ -16,6 +16,8 @@ Forwarded requests may carry test headers, which the proxy passes on like any
 other header:
 
 * ``X-E2E-Caller``      recorded, so the job knows which account sent the request;
+* ``X-E2E-Session``     recorded (as ``caller_session``): the Windows session the
+                        sending process said it runs in;
 * ``X-E2E-Request-Id``  recorded; attempts with the same id are counted;
 * ``X-E2E-Mode``        ``sse``: answer with a server-sent event stream, one event
                         per second, and record when each was sent;
@@ -162,6 +164,7 @@ class _Handler(BaseHTTPRequestHandler):
                 _ATTEMPTS[request_id] = attempt
         entry.update(
             caller=self.headers.get("X-E2E-Caller"),
+            caller_session=self.headers.get("X-E2E-Session"),
             request_id=request_id,
             mode=mode,
             attempt=attempt,

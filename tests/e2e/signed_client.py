@@ -3,8 +3,9 @@
 Runs as whichever Windows account starts it and sends requests the way AI
 harnesses do, each with one of the API key styles the README lists, to the
 proxy on loopback. Every request carries ``X-E2E-Caller`` (this account's
-name) and a fresh ``X-E2E-Request-Id``, which the stand-in gateway records, so
-the job can match what the gateway received with the account that sent it.
+name), ``X-E2E-Session`` (the Windows session this process runs in) and a
+fresh ``X-E2E-Request-Id``, which the stand-in gateway records, so the job can
+match what the gateway received with the account and session that sent it.
 It writes what it observed to one JSON file and decides nothing.
 
 It never sees a token: the proxy adds the user's token on the way to the
@@ -16,25 +17,57 @@ Scenarios:
           challenge, one it rejects every time, then ``--count`` plain requests
   burst   ``--count`` plain requests, a little apart (run for two accounts at once)
   single  one request, with the gateway mode given by ``--mode`` (none: a plain one)
+  loop    until ``--stop-file`` exists or ``--max-seconds`` have passed: the
+          service's ``/_proxy/whoami`` answer and one plain request, then a pause of
+          ``--interval`` seconds. The result file is rewritten after every round
+          (replaced in one operation), so the job can read it while this runs.
 
-Every request records when it was sent and how long the answer took.
+``--whoami`` records the service's ``/_proxy/whoami`` answer (who the service
+takes this process to be, and the status of the agent it reached) before the
+requests. Every request records when it was sent and how long the answer took.
 ``--timeout`` bounds the wait for each answer (default 120 seconds).
 
 Usage: python -I signed_client.py --port 4000 --api-key <made-up value> --out result.json
-           [--scenario full|burst|single] [--count 5] [--mode 401-once] [--timeout 120]
+           [--scenario full|burst|single|loop] [--count 5] [--mode 401-once] [--timeout 120]
+           [--whoami] [--interval 2] [--stop-file <path>] [--max-seconds 900]
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import http.client
 import json
 import os
 from pathlib import Path
 import time
+from typing import Any
 import uuid
 
 _CHAT = "/openai/v1/chat/completions"
+
+
+def _session_id() -> int:
+    """The Windows session this process runs in (-1 if it cannot be read)."""
+    session = ctypes.c_ulong(0)
+    ok = ctypes.windll.kernel32.ProcessIdToSessionId(  # type: ignore[attr-defined]
+        os.getpid(), ctypes.byref(session)
+    )
+    return int(session.value) if ok else -1
+
+
+def _write_result(path: str, observed: dict[str, Any]) -> None:
+    """Replace the result file in one operation (a reader never sees half of it)."""
+    tmp = f"{path}.tmp"
+    Path(tmp).write_text(json.dumps(observed, indent=2), encoding="utf-8")
+    for _ in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # The job may be reading the file at this moment.
+            time.sleep(0.1)
+    os.replace(tmp, path)
 
 
 class _Client:
@@ -43,6 +76,29 @@ class _Client:
         self.api_key = api_key
         self.timeout = timeout
         self.caller = os.environ.get("USERNAME", "")
+        self.session_id = _session_id()
+
+    def whoami(self) -> dict[str, object]:
+        """The service's /_proxy/whoami answer (no API key, nothing forwarded)."""
+        result: dict[str, object] = {}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        started = time.time()
+        result["sent_at"] = started
+        try:
+            conn.request("GET", "/_proxy/whoami", headers={"Host": f"127.0.0.1:{self.port}"})
+            response = conn.getresponse()
+            raw = response.read()
+            result["status"] = response.status
+            result["answered_after_seconds"] = round(time.time() - started, 3)
+            try:
+                result["json"] = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                result["text"] = raw[:2000].decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as exc:
+            result["exception"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            conn.close()
+        return result
 
     def send(
         self,
@@ -58,6 +114,7 @@ class _Client:
             "Host": f"127.0.0.1:{self.port}",
             "Content-Type": "application/json",
             "X-E2E-Caller": self.caller,
+            "X-E2E-Session": str(self.session_id),
             "X-E2E-Request-Id": request_id,
             **key_headers,
         }
@@ -118,14 +175,50 @@ def main() -> int:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--scenario", choices=("full", "burst", "single"), default="full")
+    parser.add_argument("--scenario", choices=("full", "burst", "single", "loop"), default="full")
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--mode", default="", choices=("", "401-once", "401-always", "sse"))
     parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--whoami", action="store_true")
+    parser.add_argument("--interval", type=float, default=2.0)
+    parser.add_argument("--stop-file", default="")
+    parser.add_argument("--max-seconds", type=float, default=900.0)
     args = parser.parse_args()
 
     client = _Client(args.port, args.api_key, args.timeout)
     key = args.api_key
+    observed: dict[str, Any] = {
+        "username": client.caller,
+        "pid": os.getpid(),
+        "session_id": client.session_id,
+        "scenario": args.scenario,
+    }
+    if args.whoami:
+        observed["whoami"] = client.whoami()
+
+    if args.scenario == "loop":
+        rounds: list[dict[str, object]] = []
+        observed["rounds"] = rounds
+        observed["running"] = True
+        deadline = time.monotonic() + args.max_seconds
+        i = 0
+        while time.monotonic() < deadline:
+            if args.stop_file and Path(args.stop_file).exists():
+                break
+            rounds.append(
+                {
+                    "i": i,
+                    "whoami": client.whoami(),
+                    "request": client.send(f"loop_{i}", _CHAT, {"x-api-key": key}),
+                }
+            )
+            _write_result(args.out, observed)
+            i += 1
+            time.sleep(args.interval)
+        observed["running"] = False
+        _write_result(args.out, observed)
+        return 0
+
     requests: list[dict[str, object]] = []
     if args.scenario == "full":
         # The API key styles of the README's header table.
@@ -154,12 +247,7 @@ def main() -> int:
             if args.scenario == "burst":
                 time.sleep(0.2)
 
-    observed = {
-        "username": client.caller,
-        "pid": os.getpid(),
-        "scenario": args.scenario,
-        "requests": requests,
-    }
+    observed["requests"] = requests
     Path(args.out).write_text(json.dumps(observed, indent=2), encoding="utf-8")
     return 0
 
