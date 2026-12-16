@@ -441,10 +441,10 @@ jobs:
               -AgentRunning $false -Elevated $true -Upstream $env:GK_UPSTREAM
           Complete-E2EStep
 
-      # The logon task fires when a user logs on interactively, which a hosted runner
-      # cannot do for a second account. The agent is therefore started by a task that runs
-      # the logon task's own program and arguments as the standard user (not logged on,
-      # so the agent runs in session 0 rather than in a desktop session).
+      # The logon task fires when a user logs on interactively; this job does not log the
+      # users on (the logon-e2e job does, through Remote Desktop). The agent is started by a
+      # task that runs the logon task's own program and arguments as the standard user (not
+      # logged on, so the agent runs in session 0 rather than in a desktop session).
       - name: Agent of the standard user - the SYSTEM service reaches it and passes on its answer
         shell: powershell
         run: |

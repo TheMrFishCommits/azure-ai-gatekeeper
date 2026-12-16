@@ -26,6 +26,15 @@
   user's token in each request, every API key style, streaming, the refresh after a 401,
   a restarted agent using its cache, and that no issued token appears in any log. An
   authority on a loopback address is shown to be refused by MSAL.
+- **Token lifetime.** The install job also lets a short-lived token expire (the next
+  request carries a new token from a silent refresh token grant) and has the sign-in
+  service refuse the refresh token: the client gets 504 `agent_timeout` at the service's
+  deadline with nothing forwarded, other users are served, and `azure-ai-gatekeeper login`
+  restores service without restarting the agent or the service.
+- **Logon task.** A new job logs a standard user on through Remote Desktop from the runner
+  to itself and checks that the logon task, not the job, started the agent in that
+  session, that a process in the session reaches it through the service, that its tray
+  icon is in the notification area, and that it ends at logoff.
 - **Upgrade from 0.1.0.** A new job installs 0.1.0 as its README says, which stops when
   its service cannot read its own configuration, and runs the current installer over
   that and over a working 0.1.0. A kept configuration with an `http://` gateway or
