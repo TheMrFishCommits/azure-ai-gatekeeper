@@ -325,12 +325,13 @@ function Invoke-E2EAsUser {
     $lines = @(
         '@echo off',
         ('{0} > "{1}" 2>&1 < NUL' -f $CommandLine, $logFile),
-        ('echo %errorlevel%> "{0}"' -f $exitFile)
+        # Redirection first: "echo 0> file" would redirect handle 0 instead of writing "0".
+        ('> "{0}" echo %errorlevel%' -f $exitFile)
     )
     [System.IO.File]::WriteAllLines((Join-Path $ControlDir $RunFile), $lines, [System.Text.Encoding]::ASCII)
 
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-    $done = Wait-E2E -TimeoutSeconds $TimeoutSeconds -Condition { Test-Path -LiteralPath $exitFile }
+    $done = Wait-E2E -TimeoutSeconds $TimeoutSeconds -Condition { (Read-E2ETextFile -Path $exitFile).Trim() -match '^-?\d+$' }
     if (-not $done) {
         $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
         $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
@@ -339,8 +340,7 @@ function Invoke-E2EAsUser {
         throw ("Command '$Id' run as the test user did not finish within $TimeoutSeconds s " +
             "(task state: $state; last task result: 0x{0:X}). Output so far:`n{1}" -f [int64]$info.LastTaskResult, $partial)
     }
-    Start-Sleep -Milliseconds 300
-    $exitCode = [int]((Get-Content -LiteralPath $exitFile -Raw).Trim())
+    $exitCode = [int]((Read-E2ETextFile -Path $exitFile).Trim())
     $output = ''
     if (Test-Path -LiteralPath $logFile) { $output = [string](Get-Content -LiteralPath $logFile -Raw) }
     return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
