@@ -834,6 +834,62 @@ function Write-E2ERdpDiagnostics {
             Write-Host "        [$log $($_.Id) $($_.TimeCreated.ToString('HH:mm:ss'))] $($m.Substring(0, [Math]::Min(240, $m.Length)))"
         }
     }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $Since; Level = 1, 2, 3 } -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object {
+        $m = ($_.Message -replace '\s+', ' ')
+        Write-Host "        [Application $($_.ProviderName) $($_.Id) $($_.TimeCreated.ToString('HH:mm:ss'))] $($m.Substring(0, [Math]::Min(240, $m.Length)))"
+    }
+}
+
+function Write-E2ERdpSettings {
+    <# The Remote Desktop settings that limit sessions and connections (registry and policy), for the log. #>
+    $keys = @(
+        'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp',
+        'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services')
+    $names = 'fDenyTSConnections|fSingleSessionPerUser|MaxInstanceCount|fInheritMaxSessionTime|MaxConnectionTime|MaxDisconnectionTime|MaxIdleTime|UserAuthentication|SecurityLayer|MaxSessions|fAllowToGetHelp|TSAppCompat|TSServerDrainMode|fEnableWinStation'
+    foreach ($key in $keys) {
+        $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $item) { Write-Host "        $key : (none)"; continue }
+        $values = @($item.PSObject.Properties | Where-Object { $_.Name -match "^($names)$" } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+        Write-Host "        $key : $($values -join ', ')"
+    }
+}
+
+function Wait-E2ERdpLogon {
+    <#
+    Waits until <UserName> has an active session, watching the mstsc.exe process that was
+    started for it: if that client exits first, says when and with which exit code, and
+    keeps a screenshot (screenshots are also kept 3 and 12 seconds after the start).
+    Returns the session or $null.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [int]$TimeoutSeconds = 150,
+        [string]$ScreenshotBase = ''
+    )
+    $started = Get-Date
+    $deadline = $started.AddSeconds($TimeoutSeconds)
+    $shots = @(3, 12)
+    $exitedAt = $null
+    while ((Get-Date) -lt $deadline) {
+        $s = @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $UserName -and $_.State -eq 'Active' }) | Select-Object -First 1
+        if ($s) { return $s }
+        $elapsed = ((Get-Date) - $started).TotalSeconds
+        if ($ScreenshotBase -and $shots.Count -gt 0 -and $elapsed -ge $shots[0]) {
+            Save-E2EScreenshot -Path ("{0}-{1}s.png" -f $ScreenshotBase, $shots[0])
+            $shots = @($shots | Select-Object -Skip 1)
+        }
+        if (-not $exitedAt -and $Client.HasExited) {
+            $exitedAt = Get-Date
+            Write-Host ("        mstsc.exe ({0}) exited after {1:N1} s with exit code {2}" -f $Client.Id, ($exitedAt - $started).TotalSeconds, $Client.ExitCode)
+            if ($ScreenshotBase) { Save-E2EScreenshot -Path "$ScreenshotBase-client-exited.png" }
+        }
+        # A client that has gone gets a little time for a session that is still being set up.
+        if ($exitedAt -and ((Get-Date) - $exitedAt).TotalSeconds -gt 15) { return $null }
+        Start-Sleep -Seconds 1
+    }
+    return $null
 }
 
 function Get-E2EDeskUsers {

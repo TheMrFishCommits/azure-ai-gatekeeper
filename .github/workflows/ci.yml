@@ -1755,22 +1755,34 @@ jobs:
           Assert-E2E ($sids['A'] -ne $sids['B']) 'the two accounts have different SIDs'
           $listening = Wait-E2E -TimeoutSeconds 60 -Condition { @(Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue).Count -gt 0 }
           Assert-E2E $listening 'Remote Desktop listens on port 3389'
+          Write-Host 'Remote Desktop settings:'
+          Write-E2ERdpSettings
 
           $logonStarted = Get-Date
           $sessions = @{}
           $clients = @{}
           foreach ($u in $users.Values) {
-              $since = Get-Date
-              Write-Host "mstsc.exe /v:$($u.Address) as $($u.Name)"
-              $client = Start-E2ERdpClient -Address $u.Address -UserName $u.Name
-              $clients[$u.Key] = $client.Id
               $name = $u.Name
-              $s = Wait-E2E -TimeoutSeconds 150 -IntervalMilliseconds 1000 -Condition {
-                  @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $name -and $_.State -eq 'Active' }) | Select-Object -First 1
-              }
-              if (-not $s) {
-                  Write-Host "        no active session for $name after 150 s"
-                  Write-E2ERdpDiagnostics -Since $since -Screenshot "$work\diag\rdp-$($u.Key).png"
+              $s = $null
+              $attempts = @('as the runner image has it', 'with no limit on the number of RDP-Tcp connections')
+              for ($n = 1; $n -le $attempts.Count -and -not $s; $n++) {
+                  $since = Get-Date
+                  if ($n -eq 2) {
+                      # Second try: lift a connection limit, should one be what refused the client.
+                      [Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp', 'MaxInstanceCount', -1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                      Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name 'MaxInstanceCount' -ErrorAction SilentlyContinue
+                      Write-E2ERdpSettings
+                  }
+                  Write-Host "Attempt ${n}: mstsc.exe /v:$($u.Address) as $name - $($attempts[$n - 1])"
+                  $client = Start-E2ERdpClient -Address $u.Address -UserName $name
+                  $clients[$u.Key] = $client.Id
+                  $s = Wait-E2ERdpLogon -Client $client -UserName $name -TimeoutSeconds 150 -ScreenshotBase "$work\diag\rdp-$($u.Key)-$n"
+                  if (-not $s) {
+                      Write-Host "        no active session for $name"
+                      Write-E2ERdpDiagnostics -Since $since -Screenshot "$work\diag\rdp-$($u.Key)-$n-end.png"
+                      if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue }
+                      foreach ($x in @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $name })) { [void](Invoke-E2ELogoff -SessionId $x.SessionId) }
+                  }
               }
               Assert-E2E $s "a Remote Desktop session of $name is active"
               if ($s) {
