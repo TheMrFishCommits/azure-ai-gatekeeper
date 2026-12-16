@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Claims challenges from the gateway.** After a 401 with
+  `WWW-Authenticate: Bearer ... claims="<base64>"` the service passed the base64 text to
+  the agent as the claims challenge, and MSAL sent it to the sign-in service as the
+  `claims` parameter, which must be JSON; the refresh that should satisfy the challenge
+  would have been refused. The service now decodes the challenge (standard or URL-safe
+  base64, with or without padding) and passes on the JSON object; a value that is not
+  base64 of a JSON object, or is longer than 8192 characters, is dropped and the token is
+  refreshed without claims, as before for a 401 without a challenge.
+
 ## 0.2.0
 
 ### Security

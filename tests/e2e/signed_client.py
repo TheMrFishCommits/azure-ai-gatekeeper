@@ -1,0 +1,153 @@
+"""Requests through the installed proxy from a signed-in user's process (CI only).
+
+Runs as whichever Windows account starts it and sends requests the way AI
+harnesses do, each with one of the API key styles the README lists, to the
+proxy on loopback. Every request carries ``X-E2E-Caller`` (this account's
+name) and a fresh ``X-E2E-Request-Id``, which the stand-in gateway records, so
+the job can match what the gateway received with the account that sent it.
+It writes what it observed to one JSON file and decides nothing.
+
+It never sees a token: the proxy adds the user's token on the way to the
+gateway, and nothing in the replies contains one.
+
+Scenarios:
+  full    every API key style, a server-sent event stream (arrival time of each
+          event), a request the gateway rejects once with 401 and a claims
+          challenge, one it rejects every time, then ``--count`` plain requests
+  burst   ``--count`` plain requests, a little apart (run for two accounts at once)
+  single  one plain request
+
+Usage: python -I signed_client.py --port 4000 --api-key <made-up value> --out result.json
+           [--scenario full|burst|single] [--count 5]
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+_CHAT = "/openai/v1/chat/completions"
+
+
+class _Client:
+    def __init__(self, port: int, api_key: str) -> None:
+        self.port = port
+        self.api_key = api_key
+        self.caller = os.environ.get("USERNAME", "")
+
+    def send(
+        self,
+        name: str,
+        path: str,
+        key_headers: dict[str, str],
+        *,
+        mode: str = "",
+        stream: bool = False,
+    ) -> dict[str, object]:
+        request_id = uuid.uuid4().hex
+        headers = {
+            "Host": f"127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+            "X-E2E-Caller": self.caller,
+            "X-E2E-Request-Id": request_id,
+            **key_headers,
+        }
+        if mode:
+            headers["X-E2E-Mode"] = mode
+        body = json.dumps(
+            {"model": "e2e", "stream": stream, "messages": [{"role": "user", "content": name}]}
+        ).encode("utf-8")
+        result: dict[str, object] = {"name": name, "request_id": request_id, "path": path, "mode": mode}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        try:
+            started = time.time()
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            result["status"] = response.status
+            result["content_type"] = response.getheader("Content-Type")
+            result["transfer_encoding"] = response.getheader("Transfer-Encoding")
+            if stream and response.status == 200:
+                result["started_at"] = started
+                result["events"] = _read_events(response)
+            else:
+                raw = response.read()
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    result["text"] = raw[:2000].decode("utf-8", errors="replace")
+                else:
+                    result["json"] = parsed
+                    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                        result["error_code"] = parsed["error"].get("code")
+        except (OSError, http.client.HTTPException) as exc:
+            result["exception"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            conn.close()
+        return result
+
+
+def _read_events(response: http.client.HTTPResponse) -> list[dict[str, object]]:
+    """Read a server-sent event stream; note when each complete event arrived."""
+    events: list[dict[str, object]] = []
+    buffer = b""
+    while True:
+        chunk = response.read1(65536)
+        if not chunk:
+            break
+        buffer += chunk
+        while b"\n\n" in buffer:
+            raw, buffer = buffer.split(b"\n\n", 1)
+            events.append({"received_at": time.time(), "data": raw.decode("utf-8", errors="replace")})
+    return events
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--api-key", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--scenario", choices=("full", "burst", "single"), default="full")
+    parser.add_argument("--count", type=int, default=5)
+    args = parser.parse_args()
+
+    client = _Client(args.port, args.api_key)
+    key = args.api_key
+    requests: list[dict[str, object]] = []
+    if args.scenario == "full":
+        # The API key styles of the README's header table.
+        requests.append(client.send("bearer_key", _CHAT, {"Authorization": f"Bearer {key}"}))
+        requests.append(client.send("x_api_key", "/anthropic/v1/messages", {"x-api-key": key}))
+        requests.append(client.send("api_key", _CHAT, {"api-key": key}))
+        requests.append(client.send("apim_key", _CHAT, {"Ocp-Apim-Subscription-Key": key}))
+        requests.append(
+            client.send("goog_key", "/gemini/v1beta/models/e2e:generateContent", {"x-goog-api-key": key})
+        )
+        requests.append(
+            client.send("query_key", f"/gemini/v1beta/models/e2e:generateContent?alt=sse&key={key}", {})
+        )
+        requests.append(client.send("sse", _CHAT, {"api-key": key}, mode="sse", stream=True))
+        requests.append(client.send("retry_once", _CHAT, {"api-key": key}, mode="401-once"))
+        requests.append(client.send("retry_always", _CHAT, {"api-key": key}, mode="401-always"))
+    count = 1 if args.scenario == "single" else args.count
+    for i in range(count):
+        requests.append(client.send(f"plain_{i}", _CHAT, {"x-api-key": key}))
+        if args.scenario == "burst":
+            time.sleep(0.2)
+
+    observed = {
+        "username": client.caller,
+        "pid": os.getpid(),
+        "scenario": args.scenario,
+        "requests": requests,
+    }
+    Path(args.out).write_text(json.dumps(observed, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

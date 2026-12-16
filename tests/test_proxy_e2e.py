@@ -6,6 +6,7 @@ Harness HTTP client -> MultiUserProxyServer (real GetExtendedTcpTable SID auth)
 
 from __future__ import annotations
 
+import base64
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -308,9 +309,10 @@ class TestProxyEndToEnd(unittest.TestCase):
             self.assertEqual(data["refreshed_with"], "Bearer entra-jwt-v2")
             self.assertEqual(len(self.provider.calls), 2)
             self.assertTrue(self.provider.calls[1]["force_refresh"])
+            # The header carries base64; the agent (and MSAL) get the decoded JSON.
             self.assertEqual(
                 self.provider.calls[1]["claims_challenge"],
-                "eyJhY2Nlc3NfdG9rZW4iOnt9fQ==",
+                '{"access_token":{}}',
             )
         finally:
             conn.close()
@@ -342,6 +344,39 @@ class TestProxyEndToEnd(unittest.TestCase):
             self.assertEqual(data["error"]["code"], "agent_not_running")
         finally:
             conn.close()
+
+
+class TestClaimsChallenge(unittest.TestCase):
+    def test_claims_challenge_is_decoded_or_dropped(self) -> None:
+        extract = proxy_service._extract_claims_challenge
+        nbf = {"access_token": {"nbf": {"essential": True, "value": "1700000000"}}}
+        standard = base64.b64encode(json.dumps(nbf).encode("utf-8")).decode("ascii")
+        urlsafe = base64.urlsafe_b64encode(b'{"access_token":{"acrs":{"values":["c1>?"]}}}')
+        cases = {
+            # Standard alphabet with padding, as Microsoft Entra ID sends it.
+            f'Bearer realm="", error="insufficient_claims", claims="{standard}"': nbf,
+            # URL-safe alphabet without padding.
+            f'Bearer claims="{urlsafe.decode("ascii").rstrip("=")}"': {
+                "access_token": {"acrs": {"values": ["c1>?"]}}
+            },
+        }
+        for header, expected in cases.items():
+            with self.subTest(header=header):
+                self.assertEqual(json.loads(extract(header) or "null"), expected)
+        not_usable = [
+            None,
+            "",
+            'Bearer error="invalid_token"',
+            'Bearer claims="not base64!"',
+            # Base64, but not of a JSON object.
+            f'Bearer claims="{base64.b64encode(b"[1, 2]").decode("ascii")}"',
+            f'Bearer claims="{base64.b64encode(b"plain text").decode("ascii")}"',
+            f'Bearer claims="{base64.b64encode(bytes([0xFF, 0xFE])).decode("ascii")}"',
+            'Bearer claims="' + "A" * 10000 + '"',
+        ]
+        for header in not_usable:
+            with self.subTest(header=header and header[:60]):
+                self.assertIsNone(extract(header))
 
 
 if __name__ == "__main__":
