@@ -131,10 +131,15 @@ scopes = ["api://22222222-2222-2222-2222-222222222222/AI.Access"]
 #   "auto"        -> Windows WAM silent SSO if msal[broker] is installed, else browser PKCE
 #   "broker"      -> Windows WAM broker only
 #   "interactive" -> Always use browser OAuth2 PKCE on http://localhost
-#   "device_code" -> Device code flow (useful if no browser is available)
+#   "device_code" -> Device code flow (useful if no browser is available). The user signs in
+#                    with `azure-ai-gatekeeper login`, which prints the address and code to
+#                    enter and waits, or with the tray menu, which shows them as a
+#                    notification. A request never starts it: without a usable token it
+#                    gets 401 login_required at once.
 auth_flow = "auto"
 
-# Automatically pop up Microsoft login in the user's session if no cached token exists.
+# Automatically pop up Microsoft login in the user's session if no cached token exists
+# (broker and browser flows; ignored with "device_code").
 auto_interactive_login = true
 
 # Refresh cached tokens proactively when fewer than this many seconds remain.

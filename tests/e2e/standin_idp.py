@@ -22,9 +22,26 @@ Two files are written:
   the job can check that none of them appears in any log. The job keeps this
   file in an administrators-only folder and never prints or uploads it.
 
+``--control`` names a JSON file the job may write (administrators only) to
+change what the stand-in does from the next request on; it is read at every
+request, and a missing file means the defaults:
+
+* ``token_lifetime_seconds`` (3600) lifetime of the access tokens it issues;
+* ``refuse_refresh_tokens_issued_before`` (0) answer a refresh token grant with
+  ``invalid_grant`` if the refresh token was issued before this time (seconds since
+  1970), as Entra ID does for refresh tokens revoked at that time;
+* ``hold_device_codes`` (false) device codes issued while this is true are never
+  approved: every poll is ``authorization_pending`` until the code expires
+  (nobody completes that sign-in), then ``expired_token``;
+* ``device_code_lifetime_seconds`` (900) lifetime of the device codes it issues;
+* ``reuse_identity`` ("") the user name of an identity it issued before: the next
+  device code it approves signs in that identity again (the same person signing
+  in once more) instead of a new one.
+
 Usage: python -I standin_idp.py --host-name login.microsoftonline.us --port 443
            --cert idp.pem --key idp.key --tenant <guid> --client-id <guid>
            --scope api://<guid>/AI.Access --events idp-events.jsonl --secrets idp-secrets.jsonl
+           [--control idp-control.json]
 """
 
 from __future__ import annotations
@@ -70,10 +87,33 @@ class _State:
         self.audience = args.scope.rsplit("/", 1)[0]
         self.events_path = Path(args.events)
         self.secrets_path = Path(args.secrets)
+        self.control_path = Path(args.control) if args.control else None
         self.signing_key = secrets.token_bytes(32)
         self.device_codes: dict[str, dict[str, Any]] = {}
-        self.refresh_tokens: dict[str, dict[str, str]] = {}
+        self.refresh_tokens: dict[str, tuple[dict[str, str], float]] = {}
         self.identities = 0
+        self.identities_by_username: dict[str, dict[str, str]] = {}
+
+    def control(self) -> dict[str, Any]:
+        """The current control settings (defaults for a missing or unreadable file)."""
+        settings: dict[str, Any] = {
+            "token_lifetime_seconds": _TOKEN_LIFETIME_SECONDS,
+            "refuse_refresh_tokens_issued_before": 0,
+            "hold_device_codes": False,
+            "device_code_lifetime_seconds": _DEVICE_CODE_LIFETIME_SECONDS,
+            "reuse_identity": "",
+        }
+        if self.control_path is None:
+            return settings
+        try:
+            loaded = json.loads(self.control_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return settings
+        if isinstance(loaded, dict):
+            for key in settings:
+                if key in loaded:
+                    settings[key] = loaded[key]
+        return settings
 
     @property
     def authority(self) -> str:
@@ -83,15 +123,20 @@ class _State:
     def issuer(self) -> str:
         return f"{self.authority}/v2.0"
 
-    def new_identity(self) -> dict[str, str]:
+    def new_identity(self, reuse: str = "") -> dict[str, str]:
+        """A new made-up identity, or the earlier one named by ``reuse`` (caller holds the lock)."""
+        if reuse and reuse in self.identities_by_username:
+            return self.identities_by_username[reuse]
         self.identities += 1
         n = self.identities
-        return {
+        identity = {
             "oid": str(uuid.uuid4()),
             "sub": _b64url(secrets.token_bytes(24)),
             "username": f"gk-e2e-signin-{n}@e2e.invalid",
             "name": f"E2E sign-in {n}",
         }
+        self.identities_by_username[identity["username"]] = identity
+        return identity
 
     def jwt(self, claims: dict[str, Any]) -> str:
         header = {"alg": "HS256", "typ": "JWT", "kid": "gk-e2e-standin"}
@@ -115,14 +160,16 @@ class _State:
                     for kind, value in secret_values:
                         handle.write(json.dumps({"kind": kind, "value": value}) + "\n")
 
-    def issue(self, identity: dict[str, str], granted_scope: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def issue(
+        self, identity: dict[str, str], granted_scope: str, lifetime: int = _TOKEN_LIFETIME_SECONDS
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Token response and the (secret-free) part of the event that describes it."""
         now = int(time.time())
         common = {
             "iss": self.issuer,
             "iat": now,
             "nbf": now,
-            "exp": now + _TOKEN_LIFETIME_SECONDS,
+            "exp": now + lifetime,
             "sub": identity["sub"],
             "oid": identity["oid"],
             "tid": self.tenant,
@@ -141,12 +188,12 @@ class _State:
         )
         id_token = self.jwt(dict(common, aud=self.client_id))
         refresh_token = "0.E2E." + _b64url(secrets.token_bytes(48))
-        self.refresh_tokens[refresh_token] = identity
+        self.refresh_tokens[refresh_token] = (identity, time.time())
         response = {
             "token_type": "Bearer",
             "scope": granted_scope,
-            "expires_in": _TOKEN_LIFETIME_SECONDS,
-            "ext_expires_in": _TOKEN_LIFETIME_SECONDS,
+            "expires_in": lifetime,
+            "ext_expires_in": lifetime,
             "access_token": access_token,
             "refresh_token": refresh_token,
             "id_token": id_token,
@@ -157,6 +204,8 @@ class _State:
         described = {
             "username": identity["username"],
             "oid": identity["oid"],
+            "expires_in": lifetime,
+            "access_token_exp": now + lifetime,
             "access_token_sha256": fingerprint(access_token),
             "refresh_token_sha256": fingerprint(refresh_token),
             "id_token_sha256": fingerprint(id_token),
@@ -275,17 +324,21 @@ class _Handler(BaseHTTPRequestHandler):
         if st.api_scope not in scopes:
             self._error(400, "invalid_scope", "the API scope was not requested", event)
             return
+        control = st.control()
+        lifetime = int(control["device_code_lifetime_seconds"])
+        held = bool(control["hold_device_codes"])
         device_code = _b64url(secrets.token_bytes(32))
         user_code = "GK" + secrets.token_hex(4).upper()
         with st.lock:
             st.device_codes[device_code] = {
                 "user_code": user_code,
                 "polls": 0,
-                "expires_at": time.time() + _DEVICE_CODE_LIFETIME_SECONDS,
+                "expires_at": time.time() + lifetime,
                 "scopes": scopes,
                 "redeemed": False,
+                "held": held,
             }
-        event.update(status=200, user_code=user_code)
+        event.update(status=200, user_code=user_code, held=held, expires_in=lifetime)
         st.record(event, [("device_code", device_code)])
         verification_uri = f"https://{st.host}/{st.tenant}/e2e-device"
         self._send_json(
@@ -294,7 +347,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "device_code": device_code,
                 "user_code": user_code,
                 "verification_uri": verification_uri,
-                "expires_in": _DEVICE_CODE_LIFETIME_SECONDS,
+                "expires_in": lifetime,
                 "interval": 1,
                 "message": (
                     f"To sign in, use a web browser to open the page {verification_uri} and "
@@ -327,6 +380,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             event["claims"] = claims
 
+        control = st.control()
+        lifetime = int(control["token_lifetime_seconds"])
         if grant == _DEVICE_GRANT:
             device_code = form.get("device_code", "")
             with st.lock:
@@ -334,27 +389,48 @@ class _Handler(BaseHTTPRequestHandler):
                 if flow is not None:
                     flow["polls"] += 1
                     polls = flow["polls"]
-            if flow is None or flow["redeemed"] or time.time() > flow["expires_at"]:
-                self._error(400, "invalid_grant", "unknown, used or expired device code", event)
+            if flow is None or flow["redeemed"]:
+                self._error(400, "invalid_grant", "unknown or used device code", event)
                 return
             event["user_code"] = flow["user_code"]
-            if polls == 1:
-                # The user has not finished signing in yet at the first poll.
+            if time.time() > flow["expires_at"]:
+                # RFC 8628, 3.5: the device code has expired.
+                self._error(400, "expired_token", "the device code has expired", event)
+                return
+            if polls == 1 or flow["held"]:
+                # The user has not finished signing in yet at the first poll; a held
+                # code is never completed.
                 self._error(400, "authorization_pending", "waiting for the user", event)
                 return
             with st.lock:
                 flow["redeemed"] = True
-                identity = st.new_identity()
-                response, described = st.issue(identity, self._granted_scope(flow["scopes"]))
+                identity = st.new_identity(str(control["reuse_identity"] or ""))
+                response, described = st.issue(
+                    identity, self._granted_scope(flow["scopes"]), lifetime
+                )
         elif grant == "refresh_token":
             presented = form.get("refresh_token", "")
             event["presented_refresh_token_sha256"] = fingerprint(presented)
             with st.lock:
-                known = st.refresh_tokens.get(presented)
-                if known is not None:
-                    response, described = st.issue(known, self._granted_scope(event["scope"]))
-            if known is None:
+                entry = st.refresh_tokens.get(presented)
+                refused = entry is not None and entry[1] < float(
+                    control["refuse_refresh_tokens_issued_before"] or 0
+                )
+                if entry is not None and not refused:
+                    response, described = st.issue(
+                        entry[0], self._granted_scope(event["scope"]), lifetime
+                    )
+            if entry is None:
                 self._error(400, "invalid_grant", "unknown refresh token", event)
+                return
+            if refused:
+                event.update(username=entry[0]["username"], refused_by_control=True)
+                self._error(
+                    400,
+                    "invalid_grant",
+                    "the refresh token is no longer accepted; sign in again",
+                    event,
+                )
                 return
         else:
             self._error(400, "unsupported_grant_type", f"grant type {grant!r}", event)
@@ -382,6 +458,7 @@ def main() -> int:
     parser.add_argument("--scope", required=True)
     parser.add_argument("--events", required=True)
     parser.add_argument("--secrets", required=True)
+    parser.add_argument("--control", default="")
     args = parser.parse_args()
 
     _Handler.state = _State(args)

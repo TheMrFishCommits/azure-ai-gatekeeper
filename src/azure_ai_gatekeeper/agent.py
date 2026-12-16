@@ -11,9 +11,11 @@ Optionally renders a lightweight Windows system tray icon (if ``pystray`` and
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import signal
 import threading
+import time
 from typing import Any, Protocol
 
 from .config import AppConfig
@@ -36,6 +38,9 @@ class TokenProviderProtocol(Protocol):
     ) -> TokenResult: ...
     def login_interactive(self) -> TokenResult: ...
     def logout(self) -> None: ...
+    # Optional: providers that support auth_flow = "device_code" also have
+    # begin_device_code_login() -> dict (see MsalTokenProvider); it is looked up
+    # with getattr, so other providers need not define it.
 
 
 class UserSessionAgent:
@@ -57,6 +62,13 @@ class UserSessionAgent:
             sddl_override=sddl_override,
         )
         self._stop_event = threading.Event()
+
+    def _device_code_login(self) -> Callable[[], dict[str, Any]] | None:
+        """The provider's ``begin_device_code_login`` when sign-in uses the device code flow."""
+        if self.cfg.auth.auth_flow != "device_code":
+            return None
+        begin = getattr(self.provider, "begin_device_code_login", None)
+        return begin if callable(begin) else None
 
     def _handle_pipe_request(
         self,
@@ -102,6 +114,18 @@ class UserSessionAgent:
 
         if action == "login":
             try:
+                begin = self._device_code_login()
+                if begin is not None:
+                    # Answered at once with the code to enter; the caller polls "status".
+                    info = begin()
+                    return {
+                        "ok": True,
+                        "pending": True,
+                        "message": info.get("message"),
+                        "user_code": info.get("user_code"),
+                        "verification_uri": info.get("verification_uri"),
+                        "expires_in": info.get("expires_in"),
+                    }
                 tok = self.provider.login_interactive()
                 return {
                     "ok": True,
@@ -186,12 +210,43 @@ class UserSessionAgent:
                 return f"Signed in: {st['account']}"
             return "Not signed in"
 
+        def _show_signed_in(icon: Any, signed_in: bool) -> None:
+            icon.icon = _make_icon_image(signed_in)
+            icon.update_menu()
+
+        def _device_code_worker(icon: Any, begin: Callable[[], dict[str, Any]]) -> None:
+            # The windowless agent has no console: the code is shown as a notification.
+            info = begin()
+            message = str(info.get("message") or "")
+            logger.warning("Tray sign-in: %s", message)
+            try:
+                icon.notify(message, "Microsoft sign-in")
+            except Exception as exc:
+                logger.warning("Could not show the sign-in notification: %s", exc)
+            # Wait for the sign-in to end, then show the outcome.
+            deadline = time.monotonic() + float(info.get("expires_in") or 900) + 15
+            status = self.provider.get_status()
+            while status.get("login_pending") and time.monotonic() < deadline:
+                if self._stop_event.wait(2.0):
+                    return
+                status = self.provider.get_status()
+            error = status.get("last_login_error")
+            _show_signed_in(icon, bool(status.get("signed_in")) and not error)
+            if error:
+                try:
+                    icon.notify(str(error), "Microsoft sign-in")
+                except Exception as exc:
+                    logger.warning("Could not show the sign-in notification: %s", exc)
+
         def _on_login(icon: Any, _item: Any) -> None:
             def _worker() -> None:
                 try:
+                    begin = self._device_code_login()
+                    if begin is not None:
+                        _device_code_worker(icon, begin)
+                        return
                     self.provider.login_interactive()
-                    icon.icon = _make_icon_image(True)
-                    icon.update_menu()
+                    _show_signed_in(icon, True)
                 except Exception as exc:
                     logger.error("Interactive login failed: %s", exc)
 
@@ -199,8 +254,7 @@ class UserSessionAgent:
 
         def _on_logout(icon: Any, _item: Any) -> None:
             self.provider.logout()
-            icon.icon = _make_icon_image(False)
-            icon.update_menu()
+            _show_signed_in(icon, False)
 
         def _on_quit(icon: Any, _item: Any) -> None:
             self._stop_event.set()

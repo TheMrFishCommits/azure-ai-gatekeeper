@@ -60,6 +60,9 @@ shared service.
 | The agent is not running | 401 with a message that says so. | `proxy_service._fetch_user_jwt` | `test_agent_stopped_returns_clear_401`; install job (two accounts without an agent, while another user's agent runs) |
 | The agent starts while the sign-in service cannot be reached, or `auth.tenant_id` names a tenant the sign-in service does not know | The agent starts and serves its pipe. MSAL is set up on first use, not at start; a failure is answered as `authority_unavailable` with the reason (bounded in length), shown by `status` and `whoami` as not signed in, remembered for 30 seconds so that a burst of requests does not repeat the failing call, and then tried again. The request gets 401 with that reason instead of "agent not running". | `msal_auth.MsalTokenProvider._ensure_app` | `tests/test_msal_auth.py`; install job (made-up tenant) |
 | The agent does not answer (a sign-in window is open, or it hangs) | The service's pipe exchange has a deadline (`token_request_timeout_seconds`); on expiry the request gets 504 and nothing is forwarded. | `pipe_ipc._overlapped_transfer` | `test_slow_agent_times_out_and_fast_agent_still_answers`, `test_agent_timeout_becomes_a_504_and_nothing_is_forwarded` |
+| A user's access token expires | The agent serves the token it holds while more than `auth.token_expiry_buffer_seconds` remain. After that it asks MSAL, which treats a cached token with less than five minutes left as expired and redeems the refresh token; the request carries the new token, and the user does nothing. | `msal_auth.MsalTokenProvider.get_token` | install job (160-second tokens through the installed service: reused while fresh, replaced after expiry by one refresh token grant) |
+| The sign-in service refuses the refresh token (`invalid_grant`: revoked, expired, or a policy demands a new sign-in) | With the broker or browser flow and `auth.auto_interactive_login = true` (the installer's value) the agent opens a sign-in window for that request. If it is not completed before `proxy.token_request_timeout_seconds` (180 s), the request gets 504 `agent_timeout` and nothing is forwarded; other users are not affected; the agent keeps waiting for that window until it is completed or closed, and that user's further requests wait for it. With `auth_flow = "device_code"` (whatever `auto_interactive_login` says), or with `auto_interactive_login = false`, no sign-in is started: the request gets 401 `login_required` at once, with a message that says to run `azure-ai-gatekeeper login`, and nothing is forwarded. `login` signs the user in again without restarting the agent or the service. | `msal_auth.MsalTokenProvider.get_token`, `proxy_service._fetch_user_jwt` | `test_get_token_asks_for_login_without_starting_a_device_code`; install job (device code flow: 401 at once, no device code started by the agent, then `login`); the broker and browser flows and `auto_interactive_login = false` are not exercised; **Limit** (the wait for a window) |
+| `auth_flow = "device_code"`: the user must see the code | Only the user starts a device code sign-in (a request never does, row above). `azure-ai-gatekeeper login` asks the agent to start one; the agent answers at once with the address, the code and its lifetime (never the device code itself), and the command prints them, then asks the agent for its status every 3 s until the sign-in has ended: exit 0 when signed in (the status is printed), 1 when it failed or the code expired (the reason is printed), 130 on Ctrl+C. The tray menu's sign-in shows the same text as a notification and changes its icon when the sign-in ends. The agent completes the sign-in in a background thread that does not hold the provider's lock while it waits, so token requests are served meanwhile. A second `login` while the code is valid gets the same code; signing out cancels a waiting sign-in, and a result that arrives after that is discarded. `status` reports `login_pending`, and `last_login_error` and `last_login_error_code` (bounded in length) after a failed sign-in. | `msal_auth.MsalTokenProvider.begin_device_code_login`, `agent.UserSessionAgent._handle_pipe_request`, `__main__._wait_for_device_code_login` | `tests/test_device_code_login.py` (12 tests); install job (each user's `login` prints the code, then the status; a code nobody enters ends with exit 1 and `expired_token`); the tray notification is not exercised |
 | The agent answers with something that is not a token, or a broken frame | 502; the value is never placed in a header. | `proxy_service._fetch_user_jwt` | `test_token_that_is_not_token_shaped_is_never_forwarded`, `test_broken_agent_reply_becomes_a_502` |
 | Health and identity endpoints are called | They never return tokens. The health endpoint is answered before the identity check (the installer and monitors rely on it) but behind the `Host` and `Origin` gates; it reports version and upstream address to any local caller. | `proxy_service` | `test_health_and_whoami_never_leak_tokens`; **Limit** (information only) |
 
@@ -115,7 +118,7 @@ shared service.
 The installer, uninstaller and logon-task scripts need administrator rights. Their helper
 functions are exercised by `scripts/tests/Test-InstallHelpers.ps1` against temporary
 folders; the scripts as a whole are parse-checked, and run on one configuration by the
-install and upgrade jobs (see the end of this document).
+install, logon and upgrade jobs (see the end of this document).
 
 | Situation | What happens | Code | Test |
 |---|---|---|---|
@@ -207,9 +210,11 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
    An administrator edit sets that authority and `auth_flow = "device_code"`; the service
    restarts. Each of the two standard users gets an agent (the logon task's program and
    arguments, console interpreter, debug logging) and runs `azure-ai-gatekeeper login`:
-   the agent fetches the OpenID configuration, starts a device code flow, logs the
-   instructions, polls until the stand-in approves (one `authorization_pending`, then
-   tokens), reports the account, and writes its DPAPI-encrypted cache. The two users get
+   the agent fetches the OpenID configuration, starts a device code flow and answers at
+   once with the instructions, which the command prints (the stand-in's code is the one
+   shown); the agent polls until the stand-in approves (one `authorization_pending`, then
+   tokens) and writes its DPAPI-encrypted cache, and the command, asking for the agent's
+   status meanwhile, prints the signed-in account and exits with 0. The two users get
    different identities. Then, from each user's own process (`tests/e2e/signed_client.py`):
    - every API key style of the README table (`Authorization: Bearer`, `x-api-key`,
      `api-key`, `Ocp-Apim-Subscription-Key`, `x-goog-api-key`, `?key=`) is forwarded once
@@ -227,7 +232,26 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
      with the new token and answered 200; a gateway that answers 401 every time gets
      exactly two attempts and the client gets the gateway's 401;
    - a restarted agent reports the user as signed in and serves a request from its
-     encrypted cache, with no device code or token request to the sign-in service.
+     encrypted cache, with no device code or token request to the sign-in service;
+   - **token expiry**: the stand-in is switched (through a control file only
+     administrators can write) to 160-second tokens. The next token the agent gets is
+     reused for a request right after, without a request to the sign-in service; once it
+     has expired, the next request is forwarded once, with a new token for the same
+     account that came from one refresh token grant without claims (no 401, no device
+     code). The gateway received it after the old token's `exp` and before the new one's.
+     Agent and service processes are the same as before;
+   - **a refused refresh token**: the stand-in refuses every refresh token issued so far
+     (`invalid_grant`). With the installer's configuration (`auto_interactive_login =
+     true`), the next request makes the agent redeem its refresh token (refused) and the
+     client gets 401 `login_required` at once, with a message that names
+     `azure-ai-gatekeeper login`; nothing is forwarded, the agent starts no device code
+     sign-in, and the service did not wait for it. The second user's request is answered
+     200 with that user's own token. The user then runs `login` while the stand-in leaves
+     device codes uncompleted and gives them a 12-second lifetime: the command prints the
+     code and exits with 1 and `expired_token` once it has expired. A second `login`, with
+     the stand-in approving again, signs the same account in; the command printed that
+     sign-in's code, the next request carries its token, and agent and service processes
+     are still the same.
    Finally every service log, agent debug log, client output, both stand-ins' records,
    `config.toml` and both encrypted caches are searched for every access, ID and refresh
    token and device code the stand-in issued (also for JWT signatures alone, in UTF-8 and
@@ -242,15 +266,17 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
 
 ### Where the install job differs from a real deployment
 
-- **The agent is not started by the logon task.** The task is registered and its
-  definition is checked, but its "at logon" trigger never fires: a hosted runner cannot
-  log a second account on interactively. A separate task starts the same program with the
-  same arguments as the standard user, who is not logged on, so the agent runs in
-  session 0 without a desktop instead of in a user's desktop session. The tray icon and
-  everything else that needs a desktop is not exercised.
+- **The agent is not started by the logon task.** In this job the task is registered and
+  its definition is checked, but its "at logon" trigger does not fire. A separate task
+  starts the same program with the same arguments as the standard user, who is not logged
+  on, so the agent runs in session 0 without a desktop instead of in a user's desktop
+  session. The logon job (below) fires the trigger with a real Remote Desktop logon, but
+  signs nobody in.
 - **The sign-in service and the gateway are stand-ins.** The sign-in service answers
-  under `login.microsoftonline.us` because the runner's hosts file says so, approves every
-  device code without anyone signing in, and issues tokens signed with a key that exists
+  under `login.microsoftonline.us` because the runner's hosts file says so, approves
+  device codes without anyone signing in (except those the job tells it to leave
+  uncompleted), refuses refresh tokens only when the job tells it to, issues tokens with
+  the lifetime the job sets, and signs them with a key that exists
   only in that process; the stand-in gateway does not validate them. Nothing is
   exchanged with Microsoft Entra ID except the anonymous instance-discovery and metadata
   requests MSAL makes for the made-up tenant and for the loopback authority.
@@ -268,6 +294,46 @@ in the job, and, for the sign-in steps, a stand-in sign-in service. It does the 
   elevation and keep a window open); the scripts they start are run directly.
 - **One runner image.** Windows Server as provided by the hosted runner, Windows
   PowerShell 5.1 for the scripts, one Python version, default folders and default port.
+
+### The logon job
+
+The `logon-e2e` job fires the logon task with a real desktop logon. It installs the
+product as the install job does (made-up identifiers, no stand-ins), then:
+
+1. **A Remote Desktop logon.** Creates a local account that is a member of Users and
+   Remote Desktop Users only (random password, never printed; no "log on as a batch job"
+   right), switches Remote Desktop on, stores the account's credential for
+   `TERMSRV/127.0.0.2` with `cmdkey`, lets the client use a saved credential with NTLM
+   (a workgroup machine has no Kerberos) and accept the server's self-signed certificate,
+   and runs `mstsc.exe /v:127.0.0.2` from the runner's own desktop session. Windows performs
+   the whole interactive logon: a session on an `RDP-Tcp` window station is active for the
+   account, Explorer runs as the account in that session, and the Security log records a
+   RemoteInteractive (type 10) logon. Network Level Authentication stays on.
+2. **The logon task started the agent.** Checked from the administrator side: the agent's
+   pipe exists; the agent processes (the virtual environment's `pythonw.exe` launcher and
+   the interpreter it starts) run as the account, in that session, and were created after
+   the logon began; the task's last run is after the logon began; Task Scheduler's
+   operational log (switched on by the job, as it is off by default) shows the task
+   launched "due to user ... logon" (event 119), no start by hand (event 110), and the
+   launcher's process ID as the process it created for the task (event 129). The job
+   never starts the agent.
+3. **From inside the session.** A "run only when the user is logged on" task runs commands
+   as the account in its desktop session. The probe of the install job runs there: the
+   service identifies the caller by its SID and in that session, reaches the agent and
+   passes on its own answer (not signed in; 401 `authority_unavailable` for the made-up
+   tenant instead of `agent_not_running`), and every gate and file permission check of the
+   install job holds. The user's own `status` reaches the agent, which reports the
+   account, the session and the reason it has no token. A check in the session finds a
+   taskbar, the tray icon's windows of the agent process, and an icon of that window in
+   the notification area (`Shell_NotifyIconGetRect` succeeds; screenshots are kept only
+   when the job fails).
+4. **Logoff.** The session is logged off; the session, the agent processes and the pipe
+   are gone.
+
+Where it differs from a deployment: Remote Desktop to the machine itself from the runner's
+console session, one user, nobody signs in (the tray menu and its sign-in are not used),
+and Remote Desktop, Task Scheduler's operational log and the saved-credential policy are
+switched on by the job.
 
 ### The upgrade job
 
@@ -319,11 +385,12 @@ Chocolatey), so the 0.1.0 service runs under that NSSM, not the pinned one.
 - A real Entra ID tenant, a real sign-in (broker, browser, or device code with a person
   approving it), a token a real gateway validates, Continuous Access Evaluation with real
   claims, and a real Azure AI Gateway.
-- Refresh because a token expired (the install job's refreshes are triggered by the
-  gateway's 401), and an agent that must sign in again because its refresh token is no
-  longer accepted.
-- A session host with users logged on through Remote Desktop: the logon trigger, one
-  agent per session, the tray icon, and two interactive users at the same time.
+- A refused refresh token with `auto_interactive_login = false` (401 `login_required`),
+  or with the broker or browser flow, where the sign-in the agent starts is a window the
+  user can complete; a device code left for its full Entra ID lifetime of 15 minutes.
+- Two or more users logged on interactively at the same time (one agent per session), a
+  console logon, a reconnected or disconnected session, signing in or out from the tray
+  menu (and its sign-in notification), and a signed-in agent in a desktop session (the logon job signs nobody in).
 - An agent the service must refuse because it runs under the wrong account (a squatted
   pipe name) on a real installation; the unit tests cover that with one account.
 - Custom `-InstallDir`, `-ProgramDataDir`, `-ListenPort`, `-WheelhouseDir`, the

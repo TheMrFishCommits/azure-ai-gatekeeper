@@ -5,9 +5,9 @@ records every request it receives, one JSON object per line: method, path,
 the names of the query parameters and headers, and for the credential headers
 (``Authorization``, ``Ocp-Apim-Subscription-Key``, ``api-key``, ``x-api-key``,
 ``x-goog-api-key``) the SHA-256 of the value instead of the value. For a bearer
-token it also records the identity claims of its payload (``sub``, ``oid``,
-``preferred_username``, ``tid``, ``aud``); the job's tokens are made up and
-carry no secret in their claims. Bodies are never recorded.
+token it also records the identity and time claims of its payload (``sub``,
+``oid``, ``preferred_username``, ``tid``, ``aud``, ``iat``, ``exp``); the job's tokens
+are made up and carry no secret in their claims. Bodies are never recorded.
 
 ``/_standin/ping`` is the only path the test itself calls; anything else that
 arrives was forwarded by the proxy and is recorded with ``"forwarded": true``.
@@ -49,7 +49,7 @@ _CREDENTIAL_HEADERS = (
     "x-api-key",
     "x-goog-api-key",
 )
-_IDENTITY_CLAIMS = ("sub", "oid", "preferred_username", "tid", "aud")
+_IDENTITY_CLAIMS = ("sub", "oid", "preferred_username", "tid", "aud", "iat", "exp")
 _SSE_EVENTS = 5
 _SSE_INTERVAL_SECONDS = 1.0
 

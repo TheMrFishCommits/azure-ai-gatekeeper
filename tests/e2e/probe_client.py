@@ -125,6 +125,15 @@ def _file_probes(data_dir: Path, install_dir: Path) -> dict[str, str]:
     }
 
 
+def _session_id() -> int:
+    """The Windows session this process runs in (-1 if it cannot be read)."""
+    session = ctypes.c_ulong(0)
+    ok = ctypes.windll.kernel32.ProcessIdToSessionId(  # type: ignore[attr-defined]
+        os.getpid(), ctypes.byref(session)
+    )
+    return int(session.value) if ok else -1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -146,6 +155,7 @@ def main() -> int:
         "userdomain": os.environ.get("USERDOMAIN", ""),
         "is_admin": bool(ctypes.windll.shell32.IsUserAnAdmin()),  # type: ignore[attr-defined]
         "pid": os.getpid(),
+        "session_id": _session_id(),
     }
     observed["requests"] = {
         "health": _request(v4, port, "GET", "/_proxy/health"),
