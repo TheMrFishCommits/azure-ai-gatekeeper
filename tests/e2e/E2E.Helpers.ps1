@@ -708,9 +708,9 @@ namespace GkE2E
             return WTSLogoffSession(IntPtr.Zero, sessionId, true);
         }
 
-        public static bool Disconnect(int sessionId)
+        public static bool Disconnect(int sessionId, bool wait)
         {
-            return WTSDisconnectSession(IntPtr.Zero, sessionId, true);
+            return WTSDisconnectSession(IntPtr.Zero, sessionId, wait);
         }
     }
 
@@ -781,10 +781,13 @@ function Invoke-E2ELogoff {
 }
 
 function Invoke-E2EDisconnect {
-    <# Disconnects a session (what tsdiscon does): it stays logged on, without a client. #>
-    param([Parameter(Mandatory = $true)][int]$SessionId)
+    <#
+    Disconnects a session (what tsdiscon does): it stays logged on, without a client, and
+    its processes keep running. -NoWait returns at once (for this process's own session).
+    #>
+    param([Parameter(Mandatory = $true)][int]$SessionId, [switch]$NoWait)
     Initialize-E2EWts
-    return [GkE2E.Wts]::Disconnect($SessionId)
+    return [GkE2E.Wts]::Disconnect($SessionId, -not $NoWait)
 }
 
 function Set-E2ERdpCredential {

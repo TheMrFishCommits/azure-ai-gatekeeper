@@ -1761,18 +1761,28 @@ jobs:
           $logonStarted = Get-Date
           $sessions = @{}
           $clients = @{}
+          $console = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
           foreach ($u in $users.Values) {
               $name = $u.Name
               $s = $null
-              $attempts = @('as the runner image has it', 'with no limit on the number of RDP-Tcp connections')
+              if ($u.Key -eq 'B') {
+                  # Windows Server without Remote Desktop Services allows two connected sessions,
+                  # and the runner's own console session is one of them: with it and the first
+                  # user's session active, the second user is asked to pick a session to
+                  # disconnect ("There are too many users signed in"; the first run of this job).
+                  # A disconnected session does not count. The runner's session is disconnected
+                  # (its processes, this step and the first client included, keep running), so
+                  # the two users' sessions are the only connected ones.
+                  Write-Host "Disconnecting the runner's console session $console"
+                  Assert-E2E (Invoke-E2EDisconnect -SessionId $console -NoWait) "the runner's console session $console is disconnected"
+                  $off = Wait-E2E -TimeoutSeconds 30 -Condition { @(Get-E2EWtsSessions | Where-Object { $_.SessionId -eq $console -and $_.State -eq 'Disconnected' }).Count -eq 1 }
+                  Write-E2ESessions -Label 'Sessions now'
+                  Assert-E2E $off "... and stays logged on, Disconnected; this step still runs"
+                  [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_RUNNER_SESSION=$console`n")
+              }
+              $attempts = @('first try', 'second try')
               for ($n = 1; $n -le $attempts.Count -and -not $s; $n++) {
                   $since = Get-Date
-                  if ($n -eq 2) {
-                      # Second try: lift a connection limit, should one be what refused the client.
-                      [Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp', 'MaxInstanceCount', -1, [Microsoft.Win32.RegistryValueKind]::DWord)
-                      Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name 'MaxInstanceCount' -ErrorAction SilentlyContinue
-                      Write-E2ERdpSettings
-                  }
                   Write-Host "Attempt ${n}: mstsc.exe /v:$($u.Address) as $name - $($attempts[$n - 1])"
                   $client = Start-E2ERdpClient -Address $u.Address -UserName $name
                   $clients[$u.Key] = $client.Id
