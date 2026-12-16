@@ -25,6 +25,12 @@ from .dpapi import protect_bytes, unprotect_bytes
 logger = logging.getLogger(__name__)
 
 
+# How long a failed attempt to create the MSAL application is remembered before
+# the next request tries again, and how much of the failure text is passed on.
+_APP_RETRY_SECONDS = 30.0
+_APP_ERROR_DETAIL_CHARS = 300
+
+
 class AuthError(RuntimeError):
     """Raised when Microsoft Entra ID authentication fails or is required."""
 
@@ -113,8 +119,46 @@ class MsalTokenProvider:
         self._entropy = f"AzureAIGatekeeper|{cfg.tenant_id}|{cfg.client_id}".encode()
         self._cache_store = DpapiTokenCache(cfg.resolved_cache_path(), self._entropy)
         self._lock = threading.Lock()
-        self._app = self._build_app()
+        # The MSAL application is created on first use, not here: creating it
+        # contacts the sign-in service (authority discovery), and an agent that
+        # starts while that service cannot be reached, or with a tenant it does
+        # not know, must still start and be able to say so.
+        self._app: Any = None
+        self._app_error: AuthError | None = None
+        self._app_retry_at = 0.0
         self._last_token: TokenResult | None = None
+
+    def _ensure_app(self) -> Any:
+        """Return the MSAL application, creating it on first use (caller holds ``self._lock``).
+
+        A failure is reported as ``AuthError`` and remembered for
+        ``_APP_RETRY_SECONDS``, so that a burst of requests does not repeat a
+        slow, failing discovery call; after that the next request tries again.
+        """
+        if self._app is not None:
+            return self._app
+        if self._app_error is not None and time.monotonic() < self._app_retry_at:
+            raise self._app_error
+        error: AuthError
+        try:
+            self._app = self._build_app()
+            self._app_error = None
+            return self._app
+        except AuthError as exc:
+            error = exc
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[:_APP_ERROR_DETAIL_CHARS]
+            error = AuthError(
+                f"Microsoft sign-in could not be set up for {self.cfg.authority} "
+                f"({type(exc).__name__}: {detail}). Check auth.tenant_id in config.toml "
+                "and the connection to the sign-in service, then retry.",
+                code="authority_unavailable",
+            )
+        self._app = None
+        self._app_error = error
+        self._app_retry_at = time.monotonic() + _APP_RETRY_SECONDS
+        logger.warning("%s", error)
+        raise error
 
     def _build_app(self) -> Any:
         """Instantiate MSAL PublicClientApplication with optional Windows WAM broker."""
@@ -146,6 +190,8 @@ class MsalTokenProvider:
         return self._msal.PublicClientApplication(**kwargs)
 
     def _pick_account(self) -> dict[str, Any] | None:
+        if self._app is None:
+            return None
         accounts = self._app.get_accounts()
         if not accounts:
             return None
@@ -182,14 +228,21 @@ class MsalTokenProvider:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            problem: AuthError | None = None
+            try:
+                self._ensure_app()
+            except AuthError as exc:
+                # The agent is running but cannot reach, or does not know, its
+                # sign-in authority: not signed in, and the reason is given.
+                problem = exc
             acc = self._pick_account()
-            signed_in = acc is not None or self._last_token is not None
+            signed_in = problem is None and (acc is not None or self._last_token is not None)
             username = (
                 (self._last_token.account_username if self._last_token else None)
                 or (acc.get("username") if acc else None)
             )
             expires_in = self._last_token.expires_in if self._last_token else None
-            return {
+            status: dict[str, Any] = {
                 "ok": True,
                 "signed_in": bool(signed_in),
                 "account": username,
@@ -197,6 +250,10 @@ class MsalTokenProvider:
                 "auth_flow": self.cfg.auth_flow,
                 "scopes": list(self.cfg.scopes),
             }
+            if problem is not None:
+                status["error"] = str(problem)
+                status["error_code"] = problem.code
+            return status
 
     def get_token(
         self,
@@ -229,6 +286,7 @@ class MsalTokenProvider:
             ):
                 return self._last_token
 
+            app = self._ensure_app()
             account = self._pick_account()
 
             # 1. Try silent acquisition (MSAL cache + refresh token, or WAM SSO)
@@ -241,7 +299,7 @@ class MsalTokenProvider:
                 silent_kwargs["claims_challenge"] = claims_challenge
 
             if account is not None:
-                result = self._app.acquire_token_silent(**silent_kwargs)
+                result = app.acquire_token_silent(**silent_kwargs)
                 if result and "access_token" in result:
                     return self._extract_result(result)
 
@@ -262,7 +320,7 @@ class MsalTokenProvider:
                         None,
                     )
                     if sso_const is not None:
-                        result = self._app.acquire_token_silent(
+                        result = app.acquire_token_silent(
                             scopes=target_scopes,
                             account=sso_const,
                             force_refresh=force_refresh,
@@ -299,15 +357,16 @@ class MsalTokenProvider:
         Supports device code flow, Windows WAM broker sign-in, and browser
         OAuth2 Authorization Code + PKCE on an ephemeral localhost redirect.
         """
+        app = self._ensure_app()
         if self.cfg.auth_flow == "device_code":
-            flow = self._app.initiate_device_flow(scopes=target_scopes)
+            flow = app.initiate_device_flow(scopes=target_scopes)
             if "user_code" not in flow:
                 raise AuthError(
                     f"Failed to start device code flow: {flow}",
                     code="device_flow_error",
                 )
             logger.warning("Microsoft Device Login: %s", flow.get("message", ""))
-            result = self._app.acquire_token_by_device_flow(flow)
+            result = app.acquire_token_by_device_flow(flow)
             return self._extract_result(result)
 
         kwargs: dict[str, Any] = {
@@ -330,18 +389,22 @@ class MsalTokenProvider:
                 kwargs["parent_window_handle"] = hwnd
 
         logger.info("Starting interactive Microsoft sign-in for scopes=%s", target_scopes)
-        result = self._app.acquire_token_interactive(**kwargs)
+        result = app.acquire_token_interactive(**kwargs)
         return self._extract_result(result)
 
     def logout(self) -> None:
         """Remove cached MSAL accounts and delete this user's DPAPI token cache file."""
         with self._lock:
-            for acc in list(self._app.get_accounts()):
-                try:
-                    self._app.remove_account(acc)
-                except Exception as exc:
-                    logger.debug("Ignoring MSAL account removal error during logout: %s", exc)
+            app = self._app
+            if app is not None:
+                for acc in list(app.get_accounts()):
+                    try:
+                        app.remove_account(acc)
+                    except Exception as exc:
+                        logger.debug("Ignoring MSAL account removal error during logout: %s", exc)
             self._last_token = None
             self._cache_store.clear()
-            self._app = self._build_app()
+            # Created again, with an empty cache, on the next use.
+            self._app = None
+            self._app_error = None
             logger.info("Cleared Microsoft session and DPAPI token cache.")

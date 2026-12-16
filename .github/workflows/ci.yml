@@ -163,3 +163,589 @@ jobs:
           $agent = (Resolve-Path .ci\venv-agent\Scripts\python.exe).Path
           & $agent -I -m unittest discover -s tests -t tests -v
           if ($LASTEXITCODE -ne 0) { throw "Test suite failed in the agent environment." }
+
+  # Runs the real installer, the real LocalSystem service, a real agent under a standard
+  # user account, and the real uninstaller on a disposable runner. No Entra ID tenant, no
+  # sign-in and no secret is involved: the tenant, client and scope identifiers and the
+  # API key are made up, and the gateway is a stand-in on loopback (tests/e2e).
+  # What this job shows and what it cannot show is listed in SECURITY_SCAN_REPORT.md.
+  install-e2e:
+    name: End-to-end install, service and agent (real runner)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # Everything the job supplies as "release" lives under Program Files, where only
+      # administrators can write: the installer refuses inputs from anywhere else.
+      GK_ROOT: 'C:\Program Files\AzureAIGatekeeper-e2e'
+      GK_RELEASE: 'C:\Program Files\AzureAIGatekeeper-e2e\release'
+      GK_PYTHON: 'C:\Program Files\AzureAIGatekeeper-e2e\python\python.exe'
+      GK_CA: 'C:\Program Files\AzureAIGatekeeper-e2e\certs\ca.pem'
+      GK_HELPERS: 'C:\Program Files\AzureAIGatekeeper-e2e\release\tests\e2e\E2E.Helpers.ps1'
+      # Scratch folders of the job: srv (stand-in gateway), ctl (what the test users run;
+      # administrators write, users read), out (test users may write), diag (artifacts).
+      GK_WORK: 'C:\gk-e2e'
+      # The installer's documented defaults.
+      GK_INSTALL_DIR: 'C:\Program Files\AzureAIGatekeeper'
+      GK_DATA_DIR: 'C:\ProgramData\AzureAIGatekeeper'
+      GK_PORT: '4000'
+      GK_STANDIN_PORT: '18443'
+      GK_UPSTREAM: 'https://127.0.0.1:18443'
+      # Made-up identifiers. None of them names a tenant, an application or a key.
+      GK_TENANT: '00000000-0000-4000-8000-0000000e2e01'
+      GK_CLIENT: '00000000-0000-4000-8000-0000000e2e02'
+      GK_SCOPE: 'api://00000000-0000-4000-8000-0000000e2e03/AI.Access'
+      GK_API_KEY: 'gk-e2e-made-up-key-0123456789abcdef'
+      GK_USER: 'gk-e2e-user'
+      GK_OTHER_USER: 'gk-e2e-other'
+      # NSSM: the Chocolatey community package of this version embeds this archive (the
+      # package page lists its SHA-256, and names https://www.nssm.cc/ci/ as its origin).
+      # The job downloads the package file, takes the archive out of it without running
+      # any package script, and refuses it unless the hash matches.
+      NSSM_PACKAGE_VERSION: '2.24.101.20180116'
+      NSSM_ZIP_NAME: 'nssm-2.24-101-g897c7ad.zip'
+      NSSM_ZIP_SHA256: '99f5045fffbffb745d67fe3a065a953c4a3d9c253b868892d9b685b0ee7d07b8'
+      # SHA-256 of win64\nssm.exe inside that archive (empty: not compared, only printed).
+      NSSM_EXE_SHA256: ''
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build the wheel
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check build cryptography
+          if ($LASTEXITCODE -ne 0) { throw "Installing the build tools failed." }
+          python -m build --wheel
+          if ($LASTEXITCODE -ne 0) { throw "Building the wheel failed." }
+
+      # README "Prerequisites": a machine-wide Python, NSSM from a source that was
+      # verified, and the release unpacked where only administrators can write.
+      - name: Prepare Python, NSSM and the release folder under Program Files
+        shell: powershell
+        run: |
+          . .\tests\e2e\E2E.Helpers.ps1
+          $ProgressPreference = 'SilentlyContinue'
+          $root = $env:GK_ROOT
+          $release = $env:GK_RELEASE
+          New-Item -ItemType Directory -Path $root, $release, "$root\certs" | Out-Null
+
+          # Python: the runner's Python sits in a folder standard users can write to, which
+          # the installer refuses. A copy under Program Files stands in for a machine-wide
+          # installation.
+          $basePrefix = (& python -c "import sys; print(sys.base_prefix)").Trim()
+          & "$env:SystemRoot\System32\robocopy.exe" $basePrefix "$root\python" /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "Copying Python from '$basePrefix' failed (robocopy exit code $LASTEXITCODE)." }
+          $pythonVersion = (& $env:GK_PYTHON -I -c "import sys, ssl, venv; print(sys.version.split()[0])").Trim()
+          if ($LASTEXITCODE -ne 0) { throw "The copied Python does not start." }
+          Write-Host "Python $pythonVersion copied from $basePrefix to $root\python"
+
+          # The release: what the README says a release package holds, plus tests\e2e.
+          foreach ($name in @('Install-Windows.cmd', 'Uninstall-Windows.cmd', 'Check-MyProxy.cmd', 'config.example.toml', 'README.md', 'LICENSE')) {
+              Copy-Item -LiteralPath $name -Destination $release
+          }
+          New-Item -ItemType Directory -Path "$release\scripts", "$release\requirements", "$release\dist", "$release\tools", "$release\tests\e2e" | Out-Null
+          Copy-Item -Path 'scripts\*.ps1' -Destination "$release\scripts"
+          Copy-Item -Path 'requirements\agent.txt' -Destination "$release\requirements"
+          Copy-Item -Path 'tests\e2e\*' -Destination "$release\tests\e2e"
+          $wheels = @(Get-ChildItem -Path 'dist\azure_ai_gatekeeper-*.whl')
+          if ($wheels.Count -ne 1) { throw "Expected exactly one wheel in dist\, found $($wheels.Count)." }
+          Copy-Item -LiteralPath $wheels[0].FullName -Destination "$release\dist"
+          $version = ($wheels[0].Name -split '-')[1]
+
+          # NSSM, pinned by version and verified by SHA-256 before anything is taken from it.
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $package = Join-Path $env:RUNNER_TEMP 'nssm-package.zip'
+          $archivePath = Join-Path $env:RUNNER_TEMP $env:NSSM_ZIP_NAME
+          Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/NSSM/$env:NSSM_PACKAGE_VERSION" -OutFile $package -UseBasicParsing
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
+          try {
+              $entry = @($zip.Entries | Where-Object { $_.FullName -eq "tools/$env:NSSM_ZIP_NAME" })
+              if ($entry.Count -ne 1) { throw "The NSSM package does not contain tools/$env:NSSM_ZIP_NAME." }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $archivePath, $true)
+          } finally { $zip.Dispose() }
+          $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($archiveHash -ne $env:NSSM_ZIP_SHA256) {
+              throw "$env:NSSM_ZIP_NAME has SHA-256 $archiveHash, expected $env:NSSM_ZIP_SHA256. Nothing was taken from it."
+          }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+          try {
+              $entry = @($zip.Entries | Where-Object { $_.FullName -match '(^|/)win64/nssm\.exe$' })
+              if ($entry.Count -ne 1) { throw "Expected one win64/nssm.exe in $env:NSSM_ZIP_NAME, found $($entry.Count)." }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], "$release\tools\nssm.exe", $true)
+          } finally { $zip.Dispose() }
+          $nssmHash = (Get-FileHash -LiteralPath "$release\tools\nssm.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "NSSM archive SHA-256 : $archiveHash (matches the pinned value)"
+          Write-Host "nssm.exe SHA-256     : $nssmHash"
+          if ($env:NSSM_EXE_SHA256 -and $nssmHash -ne $env:NSSM_EXE_SHA256) {
+              throw "win64\nssm.exe has SHA-256 $nssmHash, expected $env:NSSM_EXE_SHA256."
+          }
+
+          # Scratch folders. Standard users get read access to ctl and nothing else here.
+          $work = $env:GK_WORK
+          $icacls = "$env:SystemRoot\System32\icacls.exe"
+          New-Item -ItemType Directory -Path $work, "$work\srv", "$work\ctl", "$work\out", "$work\diag" | Out-Null
+          & $icacls $work /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(RX)' /Q
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work." }
+          & $icacls "$work\ctl" /grant '*S-1-5-32-545:(OI)(CI)RX' /Q
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work\ctl." }
+
+          # A certificate authority and a server certificate that exist for this job only.
+          & python tests\e2e\make_certs.py "$work\srv"
+          if ($LASTEXITCODE -ne 0) { throw "Creating the stand-in certificates failed." }
+          Copy-Item -LiteralPath "$work\srv\ca.pem" -Destination $env:GK_CA
+
+          # The stand-in gateway. It records what reaches it; see the last checks of the job.
+          $standinArgs = '-I "{0}" --port {1} --cert "{2}" --key "{3}" --log "{4}"' -f `
+              "$release\tests\e2e\standin_gateway.py", $env:GK_STANDIN_PORT, "$work\srv\server.pem", "$work\srv\server.key", "$work\srv\standin-requests.jsonl"
+          $standin = Start-Process -FilePath $env:GK_PYTHON -ArgumentList $standinArgs -WindowStyle Hidden -PassThru
+          [System.IO.File]::WriteAllText("$work\srv\standin.pid", [string]$standin.Id)
+          $listening = Wait-E2E -TimeoutSeconds 30 -Condition {
+              @(Get-NetTCPConnection -LocalPort ([int]$env:GK_STANDIN_PORT) -State Listen -ErrorAction SilentlyContinue).Count -gt 0
+          }
+          Assert-E2E $listening "the stand-in gateway listens on 127.0.0.1:$env:GK_STANDIN_PORT"
+          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_INSTALL_DIR)) 'the program folder does not exist before the installation'
+          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_DATA_DIR)) 'the data folder does not exist before the installation'
+          Assert-E2E (-not (Get-Service -Name 'AzureAIGatekeeper' -ErrorAction SilentlyContinue)) 'the service does not exist before the installation'
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_NSSM_EXE_SHA256=$nssmHash`nGK_VERSION=$version`n")
+          Complete-E2EStep
+
+      - name: Install (README command line, new configuration)
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$env:GK_WORK\diag\install-1" -Arguments @(
+              '-UpstreamBaseUrl', $env:GK_UPSTREAM,
+              '-TenantId', $env:GK_TENANT,
+              '-ClientId', $env:GK_CLIENT,
+              '-Scope', $env:GK_SCOPE,
+              '-ApiKeyHeaderMode', 'both',
+              '-PythonExe', $env:GK_PYTHON,
+              '-NssmSha256', $env:GK_NSSM_EXE_SHA256,
+              '-NonInteractive')
+          Assert-E2EEqual $result.ExitCode 0 'the installer exits with 0'
+          Assert-E2E ($result.Output.Contains('(matches -NssmSha256)')) 'the installer compared nssm.exe with the pinned hash'
+          Assert-E2E ($result.Output.Contains('a new config.toml will be written')) 'the installer wrote a new configuration'
+          Assert-E2E ($result.Output.Contains('Health check answered: status=ok')) 'the installer saw the health endpoint answer'
+          Assert-E2E ($result.Output.Contains('Installation complete')) 'the installer reports completion'
+          if ($result.ExitCode -eq 0) {
+              Assert-E2EInstalledState -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR -Port ([int]$env:GK_PORT) `
+                  -Upstream $env:GK_UPSTREAM -NssmSha256 $env:GK_NSSM_EXE_SHA256 -PackageVersion $env:GK_VERSION
+              $config = Read-E2ETextFile -Path "$env:GK_DATA_DIR\config.toml"
+              Assert-E2E ($config.Contains("tenant_id = `"$env:GK_TENANT`"")) 'config.toml holds the tenant that was given'
+              Assert-E2E ($config.Contains("client_id = `"$env:GK_CLIENT`"")) 'config.toml holds the client that was given'
+              Assert-E2E ($config.Contains("scopes = [`"$env:GK_SCOPE`"]")) 'config.toml holds the scope that was given'
+          }
+          Complete-E2EStep
+
+      # The installer has no parameter for a private certificate authority; the README
+      # leaves config.toml to administrators to edit. The service must accept the edited
+      # file, and the bundle must be what makes the stand-in's certificate trusted.
+      - name: Administrator sets proxy.ca_bundle and restarts the service
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $text = Read-E2ETextFile -Path $configPath
+          $anchor = 'verify_tls = true'
+          if (-not $text.Contains($anchor)) { throw "config.toml does not contain '$anchor'." }
+          $text = $text.Replace($anchor, "$anchor`r`nca_bundle = '$env:GK_CA'")
+          [System.IO.File]::WriteAllText($configPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+          Restart-Service -Name 'AzureAIGatekeeper'
+          $health = Wait-E2E -TimeoutSeconds 30 -Condition { Invoke-E2EHealth -Port ([int]$env:GK_PORT) }
+          Assert-E2E $health 'the service starts with the edited configuration and answers the health endpoint'
+          Assert-E2EAcl -Path $configPath -Expected @(
+              'Allow S-1-5-18 0x1F01FF None/None', 'Allow S-1-5-32-544 0x1F01FF None/None', 'Allow S-1-5-32-545 0x120089 None/None')
+
+          # With the interpreter and package of the installed service environment: the TLS
+          # context the service builds verifies the stand-in with the bundle and refuses
+          # it without.
+          $tls = & "$env:GK_INSTALL_DIR\venv-service\Scripts\python.exe" -I "$env:GK_RELEASE\tests\e2e\tls_check.py" $configPath
+          $tlsExit = $LASTEXITCODE
+          Write-Host "tls_check: $tls"
+          Assert-E2EEqual $tlsExit 0 'the service TLS context trusts the stand-in through ca_bundle, and refuses it without'
+
+          $hash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_CONFIG_SHA256=$hash`n")
+          Complete-E2EStep
+
+      - name: Install again over the running installation (existing configuration is kept)
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$env:GK_WORK\diag\install-2" -Arguments @(
+              '-PythonExe', $env:GK_PYTHON,
+              '-NssmSha256', $env:GK_NSSM_EXE_SHA256,
+              '-NonInteractive')
+          Assert-E2EEqual $result.ExitCode 0 'the installer exits with 0'
+          Assert-E2E ($result.Output.Contains("Removed existing service 'AzureAIGatekeeper'")) 'the installer removed the previous service first'
+          Assert-E2E ($result.Output.Contains('the existing config.toml is kept')) 'the installer kept the existing configuration'
+          Assert-E2EEqual (Get-FileHash -LiteralPath "$env:GK_DATA_DIR\config.toml" -Algorithm SHA256).Hash $env:GK_CONFIG_SHA256 'config.toml is byte-for-byte what the administrator left'
+          if ($result.ExitCode -eq 0) {
+              Assert-E2EInstalledState -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR -Port ([int]$env:GK_PORT) `
+                  -Upstream $env:GK_UPSTREAM -NssmSha256 $env:GK_NSSM_EXE_SHA256 -PackageVersion $env:GK_VERSION
+          }
+          Complete-E2EStep
+
+      # Two local accounts that are members of Users only. Their passwords are random,
+      # exist in this step's memory only, and are handed to Task Scheduler, which is how
+      # the job later starts processes as these accounts. Nothing prints them.
+      - name: Create two standard users and the tasks that run as them
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $icacls = "$env:SystemRoot\System32\icacls.exe"
+          $cmd = "$env:SystemRoot\System32\cmd.exe"
+          $product = Get-ScheduledTask -TaskName 'AzureAIGatekeeper-UserAgent'
+          $agentExe = $product.Actions[0].Execute
+          $agentArgs = $product.Actions[0].Arguments
+
+          # The same command with the console interpreter and debug logging, for the part
+          # of the job that reads what the agent logs (pythonw.exe has no output).
+          $debugLine = '"{0}" {1} > "{2}" 2>&1 < NUL' -f ($agentExe -replace 'pythonw\.exe$', 'python.exe'),
+              ($agentArgs -replace ' agent$', ' --log-level DEBUG agent'), "$work\out\agent-debug.log"
+          [System.IO.File]::WriteAllLines("$work\ctl\agent-debug.cmd", @('@echo off', $debugLine), [System.Text.Encoding]::ASCII)
+
+          $sids = @{}
+          foreach ($name in @($env:GK_USER, $env:GK_OTHER_USER)) {
+              $password = New-E2ERandomPassword
+              $sid = New-E2EStandardUser -UserName $name -Password $password
+              $sids[$name] = $sid
+              & $icacls "$work\out" /grant "*${sid}:(OI)(CI)M" /Q
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed on $work\out." }
+              if ($name -eq $env:GK_USER) {
+                  # What the logon task would start in this user's session: same program, same arguments.
+                  Register-E2EUserTask -TaskName 'gk-e2e-agent' -UserName $name -Password $password -Execute $agentExe -Arguments $agentArgs
+                  Register-E2EUserTask -TaskName 'gk-e2e-agent-debug' -UserName $name -Password $password -Execute $cmd `
+                      -Arguments "/d /c `"$work\ctl\agent-debug.cmd`"" -WorkingDirectory "$work\out"
+                  Register-E2EUserTask -TaskName 'gk-e2e-run' -UserName $name -Password $password -Execute $cmd `
+                      -Arguments "/d /c `"$work\ctl\run.cmd`"" -WorkingDirectory "$work\out"
+              } else {
+                  Register-E2EUserTask -TaskName 'gk-e2e-run-other' -UserName $name -Password $password -Execute $cmd `
+                      -Arguments "/d /c `"$work\ctl\run-other.cmd`"" -WorkingDirectory "$work\out"
+              }
+              $password = $null
+          }
+          $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
+          foreach ($name in $sids.Keys) {
+              Assert-E2E ($admins -notcontains $sids[$name]) "$name is not a member of Administrators"
+          }
+
+          # Each account really runs commands with a standard, medium-integrity token.
+          $whoami = "`"$env:SystemRoot\System32\whoami.exe`" /user /groups /fo csv"
+          $checks = @(
+              @{ Name = $env:GK_USER; Task = 'gk-e2e-run'; RunFile = 'run.cmd' },
+              @{ Name = $env:GK_OTHER_USER; Task = 'gk-e2e-run-other'; RunFile = 'run-other.cmd' })
+          foreach ($check in $checks) {
+              $r = Invoke-E2EAsUser -Id "whoami-$($check.Name)" -CommandLine $whoami -TaskName $check.Task -RunFile $check.RunFile `
+                  -ControlDir "$work\ctl" -OutDir "$work\out"
+              Assert-E2EEqual $r.ExitCode 0 "a command runs as $($check.Name)"
+              Assert-E2E ($r.Output.Contains($sids[$check.Name])) "... under that account's SID"
+              Assert-E2E ($r.Output.Contains('S-1-16-8192')) '... at medium integrity'
+              Assert-E2E (-not $r.Output.Contains('S-1-5-32-544')) '... without the Administrators group in its token'
+          }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_USER_SID=$($sids[$env:GK_USER])`nGK_OTHER_USER_SID=$($sids[$env:GK_OTHER_USER])`n")
+          Complete-E2EStep
+
+      - name: Before any agent runs - every account is identified and told it has no agent
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $probeScript = "$env:GK_RELEASE\tests\e2e\probe_client.py"
+          $common = @{ PythonExe = $env:GK_PYTHON; ProbeScript = $probeScript; Port = [int]$env:GK_PORT; ApiKey = $env:GK_API_KEY
+              DataDir = $env:GK_DATA_DIR; InstallDir = $env:GK_INSTALL_DIR }
+
+          $line = Get-E2EProbeCommandLine @common -OutFile "$work\out\probe-user-before.json"
+          $r = Invoke-E2EAsUser -Id 'probe-user-before' -CommandLine $line -TaskName 'gk-e2e-run' -ControlDir "$work\ctl" -OutDir "$work\out"
+          Assert-E2EEqual $r.ExitCode 0 'the probe ran as the standard user'
+          Assert-E2EProbe -Path "$work\out\probe-user-before.json" -Label 'standard user, no agent yet' -ExpectedSid $env:GK_USER_SID `
+              -AgentRunning $false -Elevated $false -Upstream $env:GK_UPSTREAM
+
+          $adminSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          & $env:GK_PYTHON -I $probeScript --port $env:GK_PORT --api-key $env:GK_API_KEY --out "$work\diag\probe-admin-before.json" `
+              --data-dir $env:GK_DATA_DIR --install-dir $env:GK_INSTALL_DIR
+          Assert-E2EEqual $LASTEXITCODE 0 'the probe ran as the runner account'
+          Assert-E2EProbe -Path "$work\diag\probe-admin-before.json" -Label 'runner administrator, no agent' -ExpectedSid $adminSid `
+              -AgentRunning $false -Elevated $true -Upstream $env:GK_UPSTREAM
+          Complete-E2EStep
+
+      # The logon task fires when a user logs on interactively, which a hosted runner
+      # cannot do for a second account. The agent is therefore started by a task that runs
+      # the logon task's own program and arguments as the standard user (not logged on,
+      # so the agent runs in session 0 rather than in a desktop session).
+      - name: Agent of the standard user - the SYSTEM service reaches it and passes on its answer
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $pipe = "AzureAIGatekeeper-$env:GK_USER_SID"
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $agentPython = "$env:GK_INSTALL_DIR\venv-agent\Scripts\python.exe"
+          $cli = "`"$agentPython`" -I -m azure_ai_gatekeeper --config `"$configPath`""
+          $asUser = @{ TaskName = 'gk-e2e-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+          $asOther = @{ TaskName = 'gk-e2e-run-other'; RunFile = 'run-other.cmd'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+          $probeScript = "$env:GK_RELEASE\tests\e2e\probe_client.py"
+          $common = @{ PythonExe = $env:GK_PYTHON; ProbeScript = $probeScript; Port = [int]$env:GK_PORT; ApiKey = $env:GK_API_KEY
+              DataDir = $env:GK_DATA_DIR; InstallDir = $env:GK_INSTALL_DIR }
+
+          Write-Host "Start the agent with the logon task's command line, as $env:GK_USER"
+          Assert-E2E (-not (Test-E2EPipeExists -Name $pipe)) 'the agent pipe does not exist before the agent is started'
+          Start-ScheduledTask -TaskName 'gk-e2e-agent'
+          $up = Wait-E2E -TimeoutSeconds 60 -Condition { Test-E2EPipeExists -Name $pipe }
+          if (-not $up) {
+              $info = Get-ScheduledTaskInfo -TaskName 'gk-e2e-agent'
+              Write-Host ("The agent pipe did not appear. Task state: {0}; last result: 0x{1:X}" -f (Get-ScheduledTask -TaskName 'gk-e2e-agent').State, [int64]$info.LastTaskResult)
+              Write-Host 'Running the agent with the console interpreter for 30 seconds to capture what it prints:'
+              try {
+                  [void](Invoke-E2EAsUser -Id 'agent-diagnostic' -CommandLine "$cli --log-level DEBUG agent" -TimeoutSeconds 30 @asUser)
+              } catch { Write-Host $_.Exception.Message }
+              Write-Host (Read-E2ETextFile -Path "$work\out\agent-diagnostic.log")
+              throw "The agent started as $env:GK_USER did not create its pipe \\.\pipe\$pipe within 60 seconds."
+          }
+          Write-Host "  ok    the agent created \\.\pipe\$pipe"
+          Start-Sleep -Seconds 5
+          $agents = @(Get-E2EGatekeeperProcesses -Command agent)
+          Assert-E2E ($agents.Count -ge 1) "an agent process is running ($($agents.Count) found, including the virtual environment's launcher)"
+          foreach ($a in $agents) {
+              Write-Host "        agent process $($a.ProcessId): $($a.Name), session $($a.SessionId), $($a.Executable)"
+              Assert-E2EEqual $a.OwnerSid $env:GK_USER_SID "agent process $($a.ProcessId) runs as the standard user"
+              Assert-E2EEqual $a.Name 'pythonw.exe' "agent process $($a.ProcessId) is the windowless interpreter"
+          }
+          Assert-E2E (Test-E2EPipeExists -Name $pipe) 'the agent pipe still exists five seconds later'
+
+          Write-Host "The user's own command line reaches the agent (same-user client of the pipe)"
+          $status = Invoke-E2EAsUser -Id 'cli-status' -CommandLine "$cli status" @asUser
+          Write-Host $status.Output
+          Assert-E2EEqual $status.ExitCode 0 "'azure-ai-gatekeeper status' succeeds for the user"
+          $statusJson = $null
+          try { $statusJson = $status.Output | ConvertFrom-Json } catch { Write-Host "status output is not JSON" }
+          Assert-E2EEqual $statusJson.sid $env:GK_USER_SID 'the agent reports the SID it runs as'
+          Assert-E2EEqual $statusJson.signed_in $false 'the agent reports that nobody is signed in'
+          Assert-E2EEqual $statusJson.error_code 'authority_unavailable' 'the agent reports why: the made-up tenant is not a sign-in authority'
+
+          Write-Host "Requests from the standard user's own process"
+          $line = Get-E2EProbeCommandLine @common -OutFile "$work\out\probe-user-agent.json"
+          $r = Invoke-E2EAsUser -Id 'probe-user-agent' -CommandLine $line @asUser
+          Assert-E2EEqual $r.ExitCode 0 'the probe ran as the standard user'
+          Assert-E2EProbe -Path "$work\out\probe-user-agent.json" -Label 'standard user with agent' -ExpectedSid $env:GK_USER_SID `
+              -AgentRunning $true -Elevated $false -Upstream $env:GK_UPSTREAM -TenantId $env:GK_TENANT
+
+          Write-Host "Check-MyProxy.cmd, the self-check users are told to run"
+          $check = Invoke-E2EAsUser -Id 'check-myproxy' -CommandLine "call `"$env:GK_INSTALL_DIR\Check-MyProxy.cmd`"" @asUser
+          Write-Host $check.Output
+          Assert-E2E ($check.Output.Contains("`"sid`": `"$env:GK_USER_SID`"")) 'Check-MyProxy.cmd shows the identity the proxy sees'
+          Assert-E2E ($check.Output.Contains('"connected": true')) 'Check-MyProxy.cmd shows the agent as connected'
+          Assert-E2E (-not $check.Output.Contains('[ERROR]')) 'Check-MyProxy.cmd reports no error'
+          Assert-E2E (-not $check.Output.Contains('Starting it')) 'Check-MyProxy.cmd found the agent running'
+
+          Write-Host "Other accounts, while that agent is running"
+          $line = Get-E2EProbeCommandLine @common -OutFile "$work\out\probe-other.json" -TryPipe $pipe
+          $r = Invoke-E2EAsUser -Id 'probe-other' -CommandLine $line @asOther
+          Assert-E2EEqual $r.ExitCode 0 'the probe ran as the second standard user'
+          Assert-E2EProbe -Path "$work\out\probe-other.json" -Label 'second standard user, no agent' -ExpectedSid $env:GK_OTHER_USER_SID `
+              -AgentRunning $false -Elevated $false -Upstream $env:GK_UPSTREAM -ExpectedPipeOpen 'denied'
+
+          $adminSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          & $env:GK_PYTHON -I $probeScript --port $env:GK_PORT --api-key $env:GK_API_KEY --out "$work\diag\probe-admin-agent.json" `
+              --data-dir $env:GK_DATA_DIR --install-dir $env:GK_INSTALL_DIR --try-pipe $pipe
+          Assert-E2EEqual $LASTEXITCODE 0 'the probe ran as the runner account'
+          Assert-E2EProbe -Path "$work\diag\probe-admin-agent.json" -Label 'runner administrator, no agent' -ExpectedSid $adminSid `
+              -AgentRunning $false -Elevated $true -Upstream $env:GK_UPSTREAM
+          Write-Host "        the runner administrator opening the user's pipe directly: $((Get-Content "$work\diag\probe-admin-agent.json" -Raw | ConvertFrom-Json).pipe_open)"
+          Assert-E2E (Test-E2EPipeExists -Name $pipe) 'the agent pipe still exists after all of the above'
+          Assert-E2E (@(Get-E2EGatekeeperProcesses -Command agent).Count -ge 1) 'the agent is still running'
+          Complete-E2EStep
+
+      - name: What the agent logs - its client is the SYSTEM service, or the user
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $pipe = "AzureAIGatekeeper-$env:GK_USER_SID"
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $cli = "`"$env:GK_INSTALL_DIR\venv-agent\Scripts\python.exe`" -I -m azure_ai_gatekeeper --config `"$configPath`""
+          $asUser = @{ TaskName = 'gk-e2e-run'; ControlDir = "$work\ctl"; OutDir = "$work\out" }
+
+          # Replace the windowless agent by the same agent with a console interpreter and
+          # debug logging, so that its log can be read.
+          Stop-ScheduledTask -TaskName 'gk-e2e-agent' -ErrorAction SilentlyContinue
+          foreach ($a in @(Get-E2EGatekeeperProcesses -Command agent)) { Stop-Process -Id $a.ProcessId -Force -ErrorAction SilentlyContinue }
+          $gone = Wait-E2E -TimeoutSeconds 20 -Condition { -not (Test-E2EPipeExists -Name $pipe) }
+          Assert-E2E $gone 'the agent pipe disappears when the agent is stopped'
+          Start-ScheduledTask -TaskName 'gk-e2e-agent-debug'
+          $up = Wait-E2E -TimeoutSeconds 60 -Condition { Test-E2EPipeExists -Name $pipe }
+          Assert-E2E $up 'the agent with debug logging created its pipe'
+          if ($up) {
+              $status = Invoke-E2EAsUser -Id 'cli-status-debug' -CommandLine "$cli status" @asUser
+              Assert-E2EEqual $status.ExitCode 0 "'azure-ai-gatekeeper status' succeeds for the user"
+              $line = Get-E2EProbeCommandLine -PythonExe $env:GK_PYTHON -ProbeScript "$env:GK_RELEASE\tests\e2e\probe_client.py" -Port ([int]$env:GK_PORT) `
+                  -ApiKey $env:GK_API_KEY -OutFile "$work\out\probe-user-debug.json" -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR
+              $r = Invoke-E2EAsUser -Id 'probe-user-debug' -CommandLine $line @asUser
+              Assert-E2EEqual $r.ExitCode 0 'the probe ran as the standard user'
+              Start-Sleep -Seconds 2
+              $log = Read-E2ETextFile -Path "$work\out\agent-debug.log"
+              Write-Host '----- agent log -----'
+              Write-Host $log
+              Write-Host '---------------------'
+              Assert-E2E ($log.Contains("User auth agent listening on \\.\pipe\$pipe")) 'the agent logs the pipe it listens on'
+              Assert-E2E ($log -match 'Pipe request action=status from NT AUTHORITY\\SYSTEM') 'status request: the agent took its client to be the SYSTEM service'
+              Assert-E2E ($log -match 'Pipe request action=get_token from NT AUTHORITY\\SYSTEM') 'token request: the agent took its client to be the SYSTEM service'
+              Assert-E2E ($log -match ('Pipe request action=status from \S+\\' + [regex]::Escape($env:GK_USER) + ' ')) "status request from the user's own command line: the agent identified the user"
+              Assert-E2E ($log.Contains("Microsoft sign-in could not be set up for https://login.microsoftonline.com/$env:GK_TENANT")) 'the agent logs why it has no token to give'
+              Assert-E2E (-not ($log -match 'Rejecting')) 'the agent rejected no client'
+              Assert-E2E (-not ($log -match 'Traceback')) 'the agent log holds no traceback'
+              Assert-E2E (-not $log.Contains($env:GK_API_KEY)) 'the agent log does not contain the API key the probe sent'
+          }
+
+          # Back to the agent as the logon task starts it, for the uninstaller to find.
+          foreach ($a in @(Get-E2EGatekeeperProcesses -Command agent)) { Stop-Process -Id $a.ProcessId -Force -ErrorAction SilentlyContinue }
+          [void](Wait-E2E -TimeoutSeconds 20 -Condition { -not (Test-E2EPipeExists -Name $pipe) })
+          [void](Wait-E2E -TimeoutSeconds 20 -Condition { (Get-ScheduledTask -TaskName 'gk-e2e-agent').State -ne 'Running' })
+          Start-ScheduledTask -TaskName 'gk-e2e-agent'
+          $up = Wait-E2E -TimeoutSeconds 60 -Condition { Test-E2EPipeExists -Name $pipe }
+          Assert-E2E $up 'the windowless agent is running again'
+          Complete-E2EStep
+
+      - name: Service log and stand-in gateway - gates logged, no key logged, nothing forwarded
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $log = Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs"
+          Write-Host '----- service log -----'
+          Write-Host $log
+          Write-Host '-----------------------'
+          Assert-E2E ($log -match 'Blocked GET request with an unexpected Host header') 'the service logged the refused Host header'
+          Assert-E2E ($log -match 'Blocked POST request from a browser context') 'the service logged the refused web-page request'
+          Assert-E2E (-not ($log -match 'SECURITY ALERT')) 'the service raised no pipe security alert'
+          Assert-E2E (-not ($log -match 'Traceback')) 'the service log holds no traceback'
+          Assert-E2E (-not $log.Contains($env:GK_API_KEY)) 'the service log does not contain the API key the probes sent'
+
+          $requests = @(Get-E2EStandinRequests -LogPath "$env:GK_WORK\srv\standin-requests.jsonl")
+          $forwarded = @($requests | Where-Object { $_.forwarded })
+          Write-Host "The stand-in gateway received $($requests.Count) request(s), $($forwarded.Count) of them forwarded by the proxy."
+          Assert-E2E (@($requests | Where-Object { -not $_.forwarded }).Count -ge 1) 'the stand-in gateway was reachable (it recorded the TLS check)'
+          Assert-E2EEqual $forwarded.Count 0 'no request was forwarded to the gateway: nobody was signed in, and refused requests stop at the proxy'
+          Complete-E2EStep
+
+      - name: Uninstall (default) - program removed, configuration, logs and token caches kept
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $work = $env:GK_WORK
+          $pipe = "AzureAIGatekeeper-$env:GK_USER_SID"
+          Copy-E2EDiagnostics -Destination "$work\diag\before-uninstall" -DataDir $env:GK_DATA_DIR -OutDir "$work\out" -ControlDir "$work\ctl"
+
+          # A placeholder where the user's encrypted token cache would be (nobody signed in,
+          # so the agent never wrote one). It is not a token cache and holds no secret.
+          $userProfile = @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { $_.SID -eq $env:GK_USER_SID })
+          Assert-E2EEqual $userProfile.Count 1 'the standard user has a profile on this machine'
+          $cacheDir = Join-Path $userProfile[0].LocalPath 'AppData\Local\AzureAIGatekeeper'
+          $cacheFile = Join-Path $cacheDir 'msal_token_cache.dpapi'
+          New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          [System.IO.File]::WriteAllText($cacheFile, 'placeholder written by the end-to-end test; not a token cache')
+          $configHash = (Get-FileHash -LiteralPath "$env:GK_DATA_DIR\config.toml" -Algorithm SHA256).Hash
+          Assert-E2E (@(Get-E2EGatekeeperProcesses -Command agent).Count -ge 1) 'an agent is running when the uninstaller starts'
+
+          # The copy in the program folder, which is what Uninstall-Windows.cmd there runs.
+          $result = Invoke-E2EScript -Script "$env:GK_INSTALL_DIR\scripts\uninstall.ps1" -LogBase "$work\diag\uninstall-1"
+          Assert-E2EEqual $result.ExitCode 0 'the uninstaller exits with 0'
+          Assert-E2E (-not (Get-Service -Name 'AzureAIGatekeeper' -ErrorAction SilentlyContinue)) 'the service is gone'
+          Assert-E2E (-not (Get-ScheduledTask -TaskName 'AzureAIGatekeeper-UserAgent' -ErrorAction SilentlyContinue)) 'the logon task is gone'
+          Assert-E2EEqual @(Get-E2EGatekeeperProcesses -Command agent).Count 0 'no agent process is left'
+          Assert-E2EEqual @(Get-E2EGatekeeperProcesses -Command service).Count 0 'no service process is left'
+          Assert-E2E (-not (Test-E2EPipeExists -Name $pipe)) 'the agent pipe is gone'
+          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_INSTALL_DIR)) 'the program folder is gone'
+          Assert-E2E (-not (Invoke-E2EHealth -Port ([int]$env:GK_PORT))) 'the health endpoint no longer answers'
+          Assert-E2EEqual @(Get-NetTCPConnection -LocalPort ([int]$env:GK_PORT) -State Listen -ErrorAction SilentlyContinue).Count 0 'nothing listens on the proxy port'
+          foreach ($relative in @('config.toml', '.azure-ai-gatekeeper-data', 'logs')) {
+              Assert-E2E (Test-Path -LiteralPath (Join-Path $env:GK_DATA_DIR $relative)) "kept: $relative in the data folder"
+          }
+          Assert-E2EEqual (Get-FileHash -LiteralPath "$env:GK_DATA_DIR\config.toml" -Algorithm SHA256).Hash $configHash 'kept: config.toml is unchanged'
+          Assert-E2E (@(Get-ChildItem -LiteralPath "$env:GK_DATA_DIR\logs" -File).Count -ge 1) 'kept: the service logs'
+          Assert-E2E (Test-Path -LiteralPath $cacheFile -PathType Leaf) "kept: the file in the user's token cache folder"
+          Assert-E2E (Test-Path -LiteralPath "$env:GK_RELEASE\scripts\uninstall.ps1" -PathType Leaf) 'untouched: the release folder'
+          Assert-E2E (Test-Path -LiteralPath $env:GK_PYTHON -PathType Leaf) 'untouched: the machine-wide Python'
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_CACHE_DIR=$cacheDir`n")
+          Complete-E2EStep
+
+      - name: Uninstall -Purge from the release folder - data folder and token caches removed
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\uninstall.ps1" -Arguments @('-Purge') -LogBase "$env:GK_WORK\diag\uninstall-2"
+          Assert-E2EEqual $result.ExitCode 0 'the uninstaller exits with 0'
+          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_DATA_DIR)) 'the data folder is gone'
+          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_CACHE_DIR)) "the user's token cache folder is gone"
+          Assert-E2E ($result.Output -match 'Token caches in 1 of \d+ local user profile') 'the uninstaller reports one cache removed'
+          Assert-E2E (Test-Path -LiteralPath $env:ProgramData -PathType Container) 'untouched: ProgramData itself'
+          Assert-E2E (Test-Path -LiteralPath (Split-Path -Parent $env:GK_CACHE_DIR) -PathType Container) "untouched: the rest of the user's profile"
+          Assert-E2E (Test-Path -LiteralPath "$env:GK_RELEASE\scripts\uninstall.ps1" -PathType Leaf) 'untouched: the release folder'
+          Assert-E2E (Test-Path -LiteralPath $env:GK_PYTHON -PathType Leaf) 'untouched: the machine-wide Python'
+
+          $again = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\uninstall.ps1" -Arguments @('-Purge') -LogBase "$env:GK_WORK\diag\uninstall-3"
+          Assert-E2EEqual $again.ExitCode 0 'running the uninstaller again, with nothing installed, exits with 0'
+          Assert-E2E ($again.Output.Contains("Windows service 'AzureAIGatekeeper' was not present.")) '... and says that nothing was there'
+          Complete-E2EStep
+
+      - name: Collect diagnostics
+        if: failure()
+        shell: powershell
+        run: |
+          . .\tests\e2e\E2E.Helpers.ps1
+          $work = $env:GK_WORK
+          Copy-E2EDiagnostics -Destination "$work\diag\at-failure" -DataDir $env:GK_DATA_DIR -OutDir "$work\out" -ControlDir "$work\ctl"
+          if (Test-Path -LiteralPath "$work\srv\standin-requests.jsonl") { Copy-Item -LiteralPath "$work\srv\standin-requests.jsonl" -Destination "$work\diag" -Force }
+          Write-Host '----- service log -----'
+          if (Test-Path -LiteralPath "$env:GK_DATA_DIR\logs") { Write-Host (Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs") }
+          Write-Host '----- agent processes -----'
+          Get-E2EGatekeeperProcesses -Command agent | Format-List | Out-String | Write-Host
+          Write-Host '----- service -----'
+          Get-CimInstance -ClassName Win32_Service -Filter "Name='AzureAIGatekeeper'" -ErrorAction SilentlyContinue | Format-List Name, State, StartName, PathName, ExitCode | Out-String | Write-Host
+          Write-Host '----- tasks -----'
+          Get-ScheduledTask -TaskName 'gk-e2e-*', 'AzureAIGatekeeper-*' -ErrorAction SilentlyContinue | ForEach-Object {
+              $info = $_ | Get-ScheduledTaskInfo
+              Write-Host ("{0}: {1}, last result 0x{2:X}" -f $_.TaskName, $_.State, [int64]$info.LastTaskResult)
+          }
+          $global:LASTEXITCODE = 0
+
+      # Holds service logs, the configuration (made-up identifiers only), installer and
+      # uninstaller output, probe results and the stand-in's request log (header names
+      # only). No password, token or private key is written to these files.
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-e2e-diagnostics
+          path: C:\gk-e2e\diag
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove the test accounts, their tasks and the stand-in gateway
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          foreach ($task in @('gk-e2e-agent', 'gk-e2e-agent-debug', 'gk-e2e-run', 'gk-e2e-run-other')) {
+              if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+                  Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+                  Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+              }
+          }
+          foreach ($name in @($env:GK_USER, $env:GK_OTHER_USER)) {
+              if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
+          }
+          $pidFile = "$env:GK_WORK\srv\standin.pid"
+          if (Test-Path -LiteralPath $pidFile) {
+              Stop-Process -Id ([int](Get-Content -LiteralPath $pidFile -Raw)) -Force -ErrorAction SilentlyContinue
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
