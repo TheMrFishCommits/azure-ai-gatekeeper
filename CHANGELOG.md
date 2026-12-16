@@ -13,6 +13,22 @@
   base64 of a JSON object, or is longer than 8192 characters, is dropped and the token is
   refreshed without claims, as before for a 401 without a challenge.
 
+### Tests and CI
+
+- **Sign-in and forwarded requests on an installed system.** The install job now signs two
+  standard users' agents in with the device code flow to a stand-in sign-in service
+  (reached under the national-cloud authority name through the runner's hosts file and
+  trusted by the agents only, through `REQUESTS_CA_BUNDLE`) and sends requests from each
+  user's own process through the installed service to a stand-in gateway. It checks each
+  user's token in each request, every API key style, streaming, the refresh after a 401,
+  a restarted agent using its cache, and that no issued token appears in any log. An
+  authority on a loopback address is shown to be refused by MSAL.
+- **Upgrade from 0.1.0.** A new job installs 0.1.0 as its README says, which stops when
+  its service cannot read its own configuration, and runs the current installer over
+  that and over a working 0.1.0. A kept configuration with an `http://` gateway or
+  `verify_tls = false` stops the installer before it changes anything. See
+  [docs/EDGE_CASES.md](docs/EDGE_CASES.md#the-upgrade-job).
+
 ## 0.2.0
 
 ### Security

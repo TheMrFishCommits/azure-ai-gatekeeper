@@ -425,12 +425,38 @@ function Read-E2ETextFile {
     return [string]$text
 }
 
+function Read-E2EFileBytes {
+    <#
+    The bytes of a file that another process may hold open for writing (NSSM keeps the
+    service's log files open; File.ReadAllBytes refuses to share with a writer).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try {
+        $buffer = New-Object System.IO.MemoryStream
+        $stream.CopyTo($buffer)
+        return , $buffer.ToArray()
+    } finally { $stream.Dispose() }
+}
+
+function Get-E2EBytesHash {
+    <# SHA-256 (base64) of the first $Count bytes. #>
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes, [Parameter(Mandatory = $true)][int64]$Count)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($sha.ComputeHash($Bytes, 0, [int]$Count)) } finally { $sha.Dispose() }
+}
+
 function Get-E2EServiceLogBaseline {
-    <# The current length of every service log file, for Get-E2EServiceLogText -Baseline. #>
+    <#
+    Length and SHA-256 of every service log file now, for Get-E2EServiceLogText -Baseline
+    and Test-E2EServiceLogKept.
+    #>
     param([Parameter(Mandatory = $true)][string]$LogDir)
     $baseline = @{}
     foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue)) {
-        $baseline[$f.Name] = [int64]$f.Length
+        $bytes = Read-E2EFileBytes -Path $f.FullName
+        $baseline[$f.Name] = @{ Length = [int64]$bytes.Length; Sha256 = (Get-E2EBytesHash -Bytes $bytes -Count $bytes.Length) }
     }
     return $baseline
 }
@@ -438,24 +464,42 @@ function Get-E2EServiceLogBaseline {
 function Get-E2EServiceLogText {
     <#
     Everything the service has logged (NSSM writes its standard error and output to files).
-    With -Baseline (from Get-E2EServiceLogBaseline), only what was appended since: NSSM
-    appends to the files of an earlier installation instead of starting new ones.
+    With -Baseline (from Get-E2EServiceLogBaseline), only what was written since: NSSM
+    appends to the files of an earlier installation, so a file that still starts with what
+    the baseline recorded is read from there on; a file that does not (new, or rotated and
+    started again under the same name) is read whole.
     #>
     param([Parameter(Mandatory = $true)][string]$LogDir, [hashtable]$Baseline = $null)
     $text = ''
     foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        if ($null -eq $Baseline -or -not $Baseline.ContainsKey($f.Name)) {
-            $text += (Read-E2ETextFile -Path $f.FullName)
-            continue
-        }
-        $offset = [int64]$Baseline[$f.Name]
         $bytes = [byte[]]@()
-        try { $bytes = [System.IO.File]::ReadAllBytes($f.FullName) } catch { $bytes = [byte[]]@() }
+        try { $bytes = Read-E2EFileBytes -Path $f.FullName } catch { Write-Host "        cannot read $($f.Name): $($_.Exception.Message)"; continue }
+        $offset = [int64]0
+        if ($null -ne $Baseline -and $Baseline.ContainsKey($f.Name)) {
+            $before = $Baseline[$f.Name]
+            if ($bytes.Length -ge $before.Length -and (Get-E2EBytesHash -Bytes $bytes -Count $before.Length) -eq $before.Sha256) {
+                $offset = $before.Length
+            }
+        }
         if ($bytes.Length -gt $offset) {
             $text += [System.Text.Encoding]::UTF8.GetString($bytes, [int]$offset, [int]($bytes.Length - $offset))
         }
     }
     return $text
+}
+
+function Test-E2EServiceLogKept {
+    <#
+    Whether what a baseline file held is still in the log folder: at the start of the file
+    of that name, or of another one (NSSM of 0.1.0 rotates files on start, renaming them).
+    #>
+    param([Parameter(Mandatory = $true)][string]$LogDir, [Parameter(Mandatory = $true)][hashtable]$Entry)
+    foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue)) {
+        if ($f.Length -lt $Entry.Length) { continue }
+        $bytes = Read-E2EFileBytes -Path $f.FullName
+        if ($bytes.Length -ge $Entry.Length -and (Get-E2EBytesHash -Bytes $bytes -Count $Entry.Length) -eq $Entry.Sha256) { return $true }
+    }
+    return $false
 }
 
 function Get-E2ESha256Hex {
@@ -656,7 +700,10 @@ function Assert-E2EInstalledState {
         [string]$ServiceName = 'AzureAIGatekeeper',
         [string]$TaskName = 'AzureAIGatekeeper-UserAgent',
         # What an earlier installation left in the log files, from Get-E2EServiceLogBaseline.
-        [hashtable]$ServiceLogBaseline = $null
+        [hashtable]$ServiceLogBaseline = $null,
+        # Log text of the earlier installation that may still be written after the baseline
+        # (a regex); removed before the traceback check and reported.
+        [string]$EarlierServiceLogPattern = ''
     )
     $sy = $script:E2ESidSystem
     $ba = $script:E2ESidAdministrators
@@ -766,6 +813,11 @@ function Assert-E2EInstalledState {
     Assert-E2E $logText "service log reports the IPv4 loopback listener on port $Port"
     if ($logText) {
         Assert-E2E ($logText.Contains("listening on http://::1:$Port")) 'service log reports the IPv6 loopback listener'
+        if ($EarlierServiceLogPattern) {
+            $earlier = [regex]::Matches($logText, $EarlierServiceLogPattern).Count
+            Write-Host "        output of the earlier installation written after the baseline: $earlier time(s)"
+            $logText = [regex]::Replace($logText, $EarlierServiceLogPattern, '')
+        }
         Assert-E2E (-not ($logText -match 'Traceback')) 'service log holds no traceback'
     }
 }
@@ -836,11 +888,12 @@ function Invoke-E2EUpgradeOverOldRelease {
     $logDir = Join-Path $DataDir 'logs'
     $original = [System.IO.File]::ReadAllBytes($configPath)
     $baseline = Get-E2EServiceLogBaseline -LogDir $logDir
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $oldLogHashes = @{}
-    foreach ($name in $baseline.Keys) {
-        $bytes = [System.IO.File]::ReadAllBytes((Join-Path $logDir $name))
-        $oldLogHashes[$name] = [Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$baseline[$name]))
+    Write-Host "        service log files before the upgrade: $((@($baseline.Keys | Sort-Object | ForEach-Object { "$_ ($($baseline[$_].Length) bytes)" })) -join ', ')"
+    # A 0.1.0 service that cannot read its configuration is restarted by NSSM until the
+    # installer removes it, and may log its traceback once more after the baseline.
+    $earlierPattern = ''
+    if ($ExpectByteOrderMarkRemoved) {
+        $earlierPattern = '(?s)Traceback \(most recent call last\):.*?tomllib\.TOMLDecodeError: Invalid statement \(at line 1, column 1\)\r?\n?'
     }
 
     $result = Invoke-E2EScript -Script (Join-Path $Release 'scripts\Install-AzureAIGatekeeper.ps1') -LogBase $LogBase -Arguments @(
@@ -865,18 +918,12 @@ function Invoke-E2EUpgradeOverOldRelease {
     Assert-E2EEqual ([Convert]::ToBase64String($now)) ([Convert]::ToBase64String($expected)) 'config.toml is the 0.1.0 file byte for byte (less the mark, if it had one)'
     if ($result.ExitCode -eq 0) {
         Assert-E2EInstalledState -InstallDir $InstallDir -DataDir $DataDir -Port $Port -Upstream $Upstream `
-            -NssmSha256 $NssmSha256 -PackageVersion $PackageVersion -ServiceLogBaseline $baseline
+            -NssmSha256 $NssmSha256 -PackageVersion $PackageVersion -ServiceLogBaseline $baseline -EarlierServiceLogPattern $earlierPattern
     }
     Assert-E2E (Test-Path -LiteralPath (Join-Path $DataDir '.azure-ai-gatekeeper-data') -PathType Leaf) 'the data folder now carries the marker file'
-    foreach ($name in $baseline.Keys) {
-        $path = Join-Path $logDir $name
-        $kept = $false
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            $bytes = [System.IO.File]::ReadAllBytes($path)
-            $kept = ($bytes.Length -ge $baseline[$name]) -and
-                ([Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$baseline[$name])) -eq $oldLogHashes[$name])
-        }
-        Assert-E2E $kept "the 0.1.0 log $name is kept; the new service appends to it"
+    Write-Host "        service log files after the upgrade: $((@(Get-ChildItem -LiteralPath $logDir -File | Sort-Object Name | ForEach-Object { "$($_.Name) ($($_.Length) bytes)" })) -join ', ')"
+    foreach ($name in @($baseline.Keys | Sort-Object)) {
+        Assert-E2E (Test-E2EServiceLogKept -LogDir $logDir -Entry $baseline[$name]) "what the 0.1.0 log $name held is still in the log folder"
     }
     $snap = Get-E2EInstallationSnapshot -DataDir $DataDir -InstallDir $InstallDir -BasePythonExe $PythonExe
     Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'the 0.1.0 package stays in the machine-wide Python, unused (README: removed by hand)'
