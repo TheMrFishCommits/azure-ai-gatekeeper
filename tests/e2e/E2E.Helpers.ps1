@@ -465,9 +465,10 @@ function Get-E2EServiceLogText {
     <#
     Everything the service has logged (NSSM writes its standard error and output to files).
     With -Baseline (from Get-E2EServiceLogBaseline), only what was written since: NSSM
-    appends to the files of an earlier installation, so a file that still starts with what
-    the baseline recorded is read from there on; a file that does not (new, or rotated and
-    started again under the same name) is read whole.
+    appends to the files of an earlier installation, and renames them when it rotates them
+    at a start. A file that starts with what the baseline recorded for any file (under its
+    name or, rotated, under another) is read from the end of that content; any other file
+    is read whole.
     #>
     param([Parameter(Mandatory = $true)][string]$LogDir, [hashtable]$Baseline = $null)
     $text = ''
@@ -475,10 +476,12 @@ function Get-E2EServiceLogText {
         $bytes = [byte[]]@()
         try { $bytes = Read-E2EFileBytes -Path $f.FullName } catch { Write-Host "        cannot read $($f.Name): $($_.Exception.Message)"; continue }
         $offset = [int64]0
-        if ($null -ne $Baseline -and $Baseline.ContainsKey($f.Name)) {
-            $before = $Baseline[$f.Name]
-            if ($bytes.Length -ge $before.Length -and (Get-E2EBytesHash -Bytes $bytes -Count $before.Length) -eq $before.Sha256) {
-                $offset = $before.Length
+        if ($null -ne $Baseline) {
+            foreach ($before in $Baseline.Values) {
+                if ($before.Length -gt $offset -and $bytes.Length -ge $before.Length -and
+                    (Get-E2EBytesHash -Bytes $bytes -Count $before.Length) -eq $before.Sha256) {
+                    $offset = $before.Length
+                }
             }
         }
         if ($bytes.Length -gt $offset) {
