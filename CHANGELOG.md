@@ -12,6 +12,9 @@
   base64, with or without padding) and passes on the JSON object; a value that is not
   base64 of a JSON object, or is longer than 8192 characters, is dropped and the token is
   refreshed without claims, as before for a 401 without a challenge.
+- **`auth.enable_tray = false` had no effect.** The `agent` command passed "show the tray
+  icon" to the agent whenever `--no-tray` was not given, so the setting was never read.
+  The setting now decides; `--no-tray` still turns the icon off.
 
 ### Tests and CI
 

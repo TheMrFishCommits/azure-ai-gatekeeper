@@ -595,7 +595,8 @@ function Set-E2EStandinControl {
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        [System.IO.File]::Replace($tmp, $Path, $null)
+        # [NullString]::Value: PowerShell would pass $null to a string parameter as "".
+        [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
     } else {
         [System.IO.File]::Move($tmp, $Path)
     }
