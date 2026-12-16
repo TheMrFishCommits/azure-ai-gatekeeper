@@ -1593,8 +1593,10 @@ jobs:
           exit 0
 
   # Two users logged on at the same time. The runner opens two Remote Desktop sessions to
-  # itself (127.0.0.2 and 127.0.0.3), one per throw-away standard user; Windows Server
-  # allows two remote sessions without Remote Desktop Services licensing. The logon task
+  # itself (127.0.0.2 and 127.0.0.3), one per throw-away standard user. Windows Server
+  # without Remote Desktop Services allows two connected sessions and counts the runner's
+  # console session as one, so the job disconnects the runner's session (with automatic
+  # logon switched off) before the second logon; its processes keep running. The logon task
   # starts each user's agent; each user signs in from inside their own session (device
   # code against the stand-in sign-in service of the install job) and sends requests
   # through the SYSTEM service from a process in that session. Then one session is
@@ -1999,7 +2001,7 @@ jobs:
           $results = @{}
           foreach ($u in $users.Values) {
               $r = Wait-E2EAsUser -Run $started[$u.Key] -TimeoutSeconds 240
-              Assert-E2EEqual $r.ExitCode 0 "the client ran in $($u.Name)'s session"
+              Assert-E2EEqual $r.ExitCode 0 "the client in $($u.Name)'s session exited with 0"
               $results[$u.Key] = Read-E2EJsonFile -Path "$work\out\burst-$($u.Key.ToLowerInvariant()).json"
           }
           $gw = @(Read-E2EJsonLines -Path "$work\srv\standin-requests.jsonl" | Where-Object { $_.forwarded })

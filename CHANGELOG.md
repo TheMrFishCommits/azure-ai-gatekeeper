@@ -49,7 +49,19 @@
 - **Logon task.** A new job logs a standard user on through Remote Desktop from the runner
   to itself and checks that the logon task, not the job, started the agent in that
   session, that a process in the session reaches it through the service, that its tray
-  icon is in the notification area, and that it ends at logoff.
+  icon is in the notification area, and that it ends at logoff. The test user's
+  password is stored for the Remote Desktop client without appearing on a command line.
+- **Two users at once; disconnect and reconnect.** A new job keeps two standard users'
+  Remote Desktop sessions active at the same time. It checks that the logon task starts
+  one agent per session, as that user, with its own pipe, and that each user signs in
+  from inside their own session. Requests from both sessions, also at the same time,
+  reach the gateway with that user's token only, and neither session can open the
+  other user's pipe. A session disconnected while a process in it keeps sending requests
+  stays logged on and is still served; reconnected, it is the same session with the same
+  agent, and the logon task does not run again. Windows Server without Remote Desktop
+  Services allows two connected sessions and counts the runner's console as one, so the
+  job disconnects the runner's own session first. See
+  [docs/EDGE_CASES.md](docs/EDGE_CASES.md#the-sessions-job).
 - **Upgrade from 0.1.0.** A new job installs 0.1.0 as its README says, which stops when
   its service cannot read its own configuration, and runs the current installer over
   that and over a working 0.1.0. A kept configuration with an `http://` gateway or
