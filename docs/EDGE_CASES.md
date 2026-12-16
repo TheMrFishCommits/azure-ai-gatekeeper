@@ -114,18 +114,19 @@ shared service.
 
 The installer, uninstaller and logon-task scripts need administrator rights. Their helper
 functions are exercised by `scripts/tests/Test-InstallHelpers.ps1` against temporary
-folders; the scripts as a whole are parse-checked, not run, in CI.
+folders; the scripts as a whole are parse-checked, and run on one configuration by the
+install and upgrade jobs (see the end of this document).
 
 | Situation | What happens | Code | Test |
 |---|---|---|---|
-| The config is written by Windows PowerShell 5.1, whose UTF-8 output starts with a byte-order mark the service cannot parse | The file is written without one, checked, and loaded once with the installed package before the service is started. A kept config that has one is repaired. | `Write-GkUtf8NoBom`, `Remove-GkUtf8Bom` | helper self-test |
+| The config is written by Windows PowerShell 5.1, whose UTF-8 output starts with a byte-order mark the service cannot parse | The file is written without one, checked, and loaded once with the installed package before the service is started. A kept config that has one is repaired. | `Write-GkUtf8NoBom`, `Remove-GkUtf8Bom` | helper self-test; upgrade job (0.1.0 wrote its config with the mark; the upgrade removes it) |
 | The data folder already exists with entries that let users write | Owner is set to Administrators and the access list is replaced (not merged) with a protected one; the result is read back and any difference aborts the install. Users can traverse the folder and read `config.toml`, nothing else. | `Set-GkProtectedAcl`, `Protect-GkDataDirectory` | helper self-test |
 | The data folder, or something in it, is a link | The install aborts. | same | helper self-test |
 | The data folder was created beforehand by a standard user | Not adopted: a folder whose owner is not SYSTEM, Administrators or TrustedInstaller is moved aside under a timestamped name and a fresh one is created. | `Move-GkDirectoryAside`, `Test-GkOwnerTrusted` | helper self-test; call site parse-checked |
 | `-ProgramDataDir` is mistyped and names a system folder, a drive root or someone's data | Refused by install and by purge. The folder must be new, empty, or carry the marker file an earlier install wrote; system locations, their parents, drive roots and top-level folders are never accepted. (The default location without a marker is accepted for install, so that upgrades work, but never for purge.) | `Get-GkDataDirectoryState`, `Get-GkDataLocationProblems` | helper self-test |
 | `-ProgramDataDir` contains `%` (an environment variable reference such as `%ProgramData%`) | Refused by install and by purge. Paths are taken literally and never expanded, so the folder that is checked is the folder that is used; the uninstaller lists and deletes only the path the check returned. | `Get-GkDataLocationProblems`, `ConvertTo-GkComparablePath`, `scripts/uninstall.ps1` | helper self-test |
 | A folder above the data folder is a junction or link | Refused by install and by purge, whether or not the data folder itself exists yet: every existing folder above it, up to but not including the drive root, must be an ordinary folder. | `Get-GkDataDirectoryState` | helper self-test |
-| An upgrade keeps a config the new version would refuse | The install stops before the existing service or program folder is touched, and says what to edit. New and kept configs are checked with the packaged validator first. | `Test-GkConfigWithPackage` | helper self-test; installer flow parse-checked |
+| An upgrade keeps a config the new version would refuse | The install stops before the existing service or program folder is touched, and says what to edit. New and kept configs are checked with the packaged validator first. | `Test-GkConfigWithPackage` | helper self-test; upgrade job (`http://` gateway, then `verify_tls = false`, kept from 0.1.0) |
 | The config that will be in use (new or kept) sets `listen_port = 0` | The install stops before the existing service or program folder is touched: Windows would pick a different port at every start, so the installed service would have no known address. The service's own validator still accepts 0. | `Test-GkConfigWithPackage` | helper self-test (needs a wheel); installer flow parse-checked |
 | The kept config uses a non-default port | The health check after install uses the port from the config in use. | installer | parse-checked |
 | The data folder is not in the default location and a user runs the self-check script | The installer records the config path in the program folder and the script passes it on every command. | `Write-GkConfigPointer`, `Check-MyProxy.cmd` | helper self-test |
@@ -145,7 +146,7 @@ The `install-e2e` job in `.github/workflows/ci.yml` runs on a hosted Windows run
 elevated, disposable machine) for every pull request and every push to `main`. It uses
 made-up tenant, client and scope identifiers and a made-up API key, a stand-in HTTPS
 gateway on loopback (`tests/e2e/standin_gateway.py`) with a certificate authority created
-in the job, and no sign-in. It does the following and fails if any check does not hold.
+in the job, and, for the sign-in steps, a stand-in sign-in service. It does the following and fails if any check does not hold.
 
 1. **Inputs.** Builds the wheel. Copies the runner's Python to a folder under
    `C:\Program Files` (the runner's own Python is in a folder standard users can write
@@ -255,8 +256,8 @@ in the job, and no sign-in. It does the following and fails if any check does no
   requests MSAL makes for the made-up tenant and for the loopback authority.
 - **The agents trust the stand-in through `REQUESTS_CA_BUNDLE`**, set in the command file
   their task runs. A deployment trusts Microsoft's public certificates and does not set it.
-  The variable replaces, for MSAL's requests only, the certificate list `requests`
-  otherwise uses.
+  The variable replaces, for the HTTPS requests of the agent process (MSAL's), the
+  certificate list `requests` otherwise uses.
 - **The signed-in agents run with the console interpreter and debug logging**, started by
   their own tasks through that command file, instead of the logon task's windowless
   interpreter. Program and arguments are otherwise the logon task's. The device code flow
@@ -275,7 +276,9 @@ says, then runs the current installer over it. 0.1.0 is put together as a releas
 in `C:\Tools\azure-ai-gatekeeper` (the README's example): the tagged sources, the wheel
 built from them in `dist\` (the 0.1.0 installer installs that before it falls back to the
 sources) and the pinned `nssm.exe` in `tools\`. The machine-wide Python is first on
-`PATH`, where the 0.1.0 installer looks for it.
+`PATH`, where the 0.1.0 installer looks for it. That installer also prefers an
+`nssm.exe` on `PATH` to its `tools\` copy, and the runner image has one (installed by
+Chocolatey), so the 0.1.0 service runs under that NSSM, not the pinned one.
 
 1. **0.1.0 as its README says does not finish.** Its installer (unattended command line,
    Windows PowerShell 5.1) installs the package and the agent's dependencies into the
@@ -289,8 +292,10 @@ sources) and the pinned `nssm.exe` in `tools\`. The machine-wide Python is first
    it removes with a warning, removes the 0.1.0 service before anything else, and leaves
    everything the install job checks after an install (service, folders, access lists,
    logon task, health with the new version; the 0.1.0 tracebacks already in the service
-   log are not counted). The data folder now carries the marker, the 0.1.0 log files are
-   kept and appended to, and the 0.1.0 package stays in the machine-wide Python, unused.
+   log are not counted). The data folder now carries the marker, the content of every
+   0.1.0 log file is still in the log folder (NSSM, configured by both releases to rotate
+   its files, renames them with a time stamp when the service starts), and the 0.1.0
+   package stays in the machine-wide Python, unused.
    `uninstall.ps1 -Purge` then removes the service, logon task, program folder and data
    folder, lists the machine-wide package as kept, and leaves it and the 0.1.0 release
    folder in place.
