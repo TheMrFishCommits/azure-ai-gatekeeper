@@ -1772,12 +1772,21 @@ jobs:
                   # disconnect ("There are too many users signed in"; the first run of this job).
                   # A disconnected session does not count. The runner's session is disconnected
                   # (its processes, this step and the first client included, keep running), so
-                  # the two users' sessions are the only connected ones.
+                  # the two users' sessions are the only connected ones. The image logs the
+                  # runner account on automatically, which put the runner's session straight
+                  # back on the console (the second run of this job): that is switched off first.
+                  $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+                  Write-Host "        AutoAdminLogon was '$((Get-ItemProperty -LiteralPath $winlogon -Name AutoAdminLogon -ErrorAction SilentlyContinue).AutoAdminLogon)'"
+                  Set-ItemProperty -LiteralPath $winlogon -Name 'AutoAdminLogon' -Value '0' -Type String
                   Write-Host "Disconnecting the runner's console session $console"
                   Assert-E2E (Invoke-E2EDisconnect -SessionId $console -NoWait) "the runner's console session $console is disconnected"
-                  $off = Wait-E2E -TimeoutSeconds 30 -Condition { @(Get-E2EWtsSessions | Where-Object { $_.SessionId -eq $console -and $_.State -eq 'Disconnected' }).Count -eq 1 }
+                  [void](Wait-E2E -TimeoutSeconds 30 -Condition { @(Get-E2EWtsSessions | Where-Object { $_.SessionId -eq $console -and $_.State -eq 'Disconnected' }).Count -eq 1 })
+                  Start-Sleep -Seconds 10
                   Write-E2ESessions -Label 'Sessions now'
-                  Assert-E2E $off "... and stays logged on, Disconnected; this step still runs"
+                  $off = @(Get-E2EWtsSessions | Where-Object { $_.SessionId -eq $console -and $_.State -eq 'Disconnected' }).Count -eq 1
+                  Assert-E2E $off "... and stays logged on, Disconnected, ten seconds later; this step still runs"
+                  $stillA = @(Get-E2EWtsSessions | Where-Object { $_.UserName -eq $users['A'].Name -and $_.State -eq 'Active' }).Count -eq 1
+                  Assert-E2E $stillA "$($users['A'].Name)'s session is still active (its client runs in the disconnected session)"
                   [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_RUNNER_SESSION=$console`n")
               }
               $attempts = @('first try', 'second try')
