@@ -848,7 +848,7 @@ jobs:
               Write-Host "        $($p.Caller): $($entries.Count) forwarded request(s); $($bad.Count) with a problem"
               foreach ($line in ($bad | Select-Object -First 10)) { Write-Host "          $line" }
               Assert-E2E ($entries.Count -ge 12) "the gateway received requests sent by $($p.Caller)"
-              Assert-E2EEqual $bad.Count 0 "each carried Bearer <$($p.Account)'s token> and the API key in Ocp-Apim-Subscription-Key and api-key, nothing else"
+              Assert-E2EEqual $bad.Count 0 "each carried a token issued to $($p.Account) as the Authorization header, and the API key in Ocp-Apim-Subscription-Key and api-key, nothing else"
               Assert-E2EEqual @($p.Burst.requests | Where-Object { $_.status -ne 200 }).Count 0 "every request of $($p.Caller)'s concurrent burst was answered 200"
           }
 
@@ -1185,65 +1185,106 @@ jobs:
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_NSSM_EXE_SHA256=$($prepared.NssmSha256)`nGK_VERSION=$($prepared.Version)`n")
           Complete-E2EStep
 
-      - name: Install 0.1.0 as its README says
+      # The 0.1.0 installer writes config.toml with Windows PowerShell 5.1's UTF-8 encoding,
+      # which starts with a byte-order mark; the 0.1.0 service cannot parse that file
+      # (CHANGELOG 0.2.0, "Installation"). This step records how far 0.1.0 gets.
+      - name: 0.1.0 as its README says - the installer stops when its service does not start
         shell: powershell
         run: |
           . $env:GK_HELPERS
-          $work = $env:GK_WORK
           $pythonDir = Split-Path -Parent $env:GK_PYTHON
-          # 0.1.0 README: "Python 3.11+ is installed machine-wide"; its installer takes
-          # python.exe from PATH and installs the package and the agent's dependencies there.
-          $env:PATH = "$pythonDir;$pythonDir\Scripts;$env:PATH"
-          Assert-E2EEqual (Get-Command python.exe).Source $env:GK_PYTHON 'python.exe on PATH is the machine-wide Python'
-          $result = Invoke-E2EScript -Script "$env:GK_OLD_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$work\diag\install-0.1.0" -Arguments @(
+          $result = Invoke-E2EOldInstaller -OldRelease $env:GK_OLD_RELEASE -PythonExe $env:GK_PYTHON -LogBase "$env:GK_WORK\diag\install-0.1.0" -Arguments @(
               '-UpstreamBaseUrl', $env:GK_UPSTREAM,
               '-TenantId', $env:GK_TENANT,
               '-ClientId', $env:GK_CLIENT,
               '-Scope', $env:GK_SCOPE,
               '-ApiKeyHeaderMode', 'both',
               '-NonInteractive')
-          Assert-E2EEqual $result.ExitCode 0 'the 0.1.0 installer exits with 0'
-          Assert-E2E ($result.Output.Contains('Installation Complete!')) 'the 0.1.0 installer reports completion'
-          Assert-E2E ($result.Output.Contains('Registered service via NSSM.')) '... with an NSSM service'
+          $flat = ($result.Output + $result.Error) -replace "\r?\n", ''
+          Assert-E2E ($result.ExitCode -ne 0) "the 0.1.0 installer fails (exit code $($result.ExitCode))"
+          Assert-E2E ($result.Output.Contains('[4/6] Installing Windows Service') -and $result.Output.Contains('Registered service via NSSM.')) '... after installing the package and registering its NSSM service'
+          Assert-E2E ($flat.Contains("Failed to start service 'Azure AI Gatekeeper (AzureAIGatekeeper)'")) '... when it starts that service'
+          Assert-E2E (-not $result.Output.Contains('[5/6]')) '... so it never registers the logon task or checks health'
 
           $snap = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
           $snap | Format-List | Out-String | Write-Host
-          Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'azure-ai-gatekeeper 0.1.0 is installed into the machine-wide Python'
-          Assert-E2EEqual $snap.ServiceStartName 'LocalSystem' 'its service runs as LocalSystem'
+          Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'left behind: azure-ai-gatekeeper 0.1.0 in the machine-wide Python'
+          Assert-E2EEqual $snap.ServiceStartName 'LocalSystem' 'left behind: its service, registered to run as LocalSystem'
           Assert-E2EEqual $snap.NssmApplication $env:GK_PYTHON '... with the machine-wide Python'
-          Assert-E2EEqual $snap.TaskExecute (Join-Path $pythonDir 'pythonw.exe') 'its logon task starts the machine-wide pythonw.exe'
-          Assert-E2E (-not $snap.ProgramFolder -and -not $snap.DataMarker) 'there is no program folder and no data folder marker (0.1.0 has neither)'
-
+          Assert-E2EEqual $snap.TaskExecute '' 'not created: the logon task'
+          Assert-E2E (-not $snap.ProgramFolder -and -not $snap.DataMarker) 'no program folder and no data folder marker (0.1.0 has neither)'
           $bytes = [System.IO.File]::ReadAllBytes("$env:GK_DATA_DIR\config.toml")
-          $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-          Assert-E2E $hasBom 'the 0.1.0 installer wrote config.toml with a UTF-8 byte-order mark (Set-Content -Encoding UTF8 in Windows PowerShell 5.1)'
-          $health = Wait-E2E -TimeoutSeconds 20 -Condition { Invoke-E2EHealth -Port ([int]$env:GK_PORT) }
-          Assert-E2E (-not $health) 'the 0.1.0 service does not answer on the health endpoint (CHANGELOG 0.2.0: fixed by writing the file without the mark)'
-          Assert-E2E ($result.Output -match 'health check on http://127\.0\.0\.1:4000/_proxy/health failed') '... which the 0.1.0 installer reported as a warning only'
+          Assert-E2E ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'left behind: config.toml, written with a UTF-8 byte-order mark'
+          Write-Host "        service state: $((Get-Service -Name 'AzureAIGatekeeper').Status)"
+          Assert-E2E (-not (Wait-E2E -TimeoutSeconds 10 -Condition { Invoke-E2EHealth -Port ([int]$env:GK_PORT) })) 'nothing answers on the health endpoint'
           $log = Get-E2EServiceLogText -LogDir "$env:GK_DATA_DIR\logs"
-          Write-Host '----- 0.1.0 service log (last 2000 characters) -----'
-          Write-Host $log.Substring([Math]::Max(0, $log.Length - 2000))
+          Write-Host '----- 0.1.0 service log (last 1500 characters) -----'
+          Write-Host $log.Substring([Math]::Max(0, $log.Length - 1500))
           Write-Host '-----------------------------------------------------'
-          Assert-E2E ($log -match 'TOMLDecodeError') 'the 0.1.0 service log shows why: the configuration does not parse'
-
+          Assert-E2E ($log -match 'tomllib\.TOMLDecodeError: Invalid statement \(at line 1, column 1\)') 'the 0.1.0 service log shows why: it cannot parse the mark at the start of config.toml'
           $acl = Get-E2EAclSummary -Path $env:GK_DATA_DIR
           Write-Host "        data folder owner $($acl.Owner); protected $($acl.Protected); $($acl.Entries -join '; ')"
-          Assert-E2E (@('S-1-5-32-544', 'S-1-5-18') -contains $acl.Owner) 'the 0.1.0 data folder is owned by Administrators or SYSTEM, so the current installer may take it over'
-          $hash = (Get-FileHash -LiteralPath "$env:GK_DATA_DIR\config.toml" -Algorithm SHA256).Hash
+          Assert-E2E (@('S-1-5-32-544', 'S-1-5-18') -contains $acl.Owner) 'the data folder is owned by Administrators or SYSTEM, so the current installer may take it over'
+          Complete-E2EStep
+
+      - name: Current installer over the 0.1.0 that did not start - taken over, mark removed, service replaced
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          Invoke-E2EUpgradeOverOldRelease -Release $env:GK_RELEASE -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR `
+              -Port ([int]$env:GK_PORT) -Upstream $env:GK_UPSTREAM -NssmSha256 $env:GK_NSSM_EXE_SHA256 -PackageVersion $env:GK_VERSION `
+              -PythonExe $env:GK_PYTHON -OldRelease $env:GK_OLD_RELEASE -LogBase "$env:GK_WORK\diag\upgrade-from-failed" -ExpectByteOrderMarkRemoved
+          Complete-E2EStep
+
+      - name: Uninstall -Purge after that upgrade
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          Invoke-E2EPurgeAfterUpgrade -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR -PythonExe $env:GK_PYTHON `
+              -OldRelease $env:GK_OLD_RELEASE -LogBase "$env:GK_WORK\diag\purge-1"
+          Complete-E2EStep
+
+      # An administrator who saw the failure removes the mark and runs the 0.1.0 installer
+      # again without settings (it then keeps the configuration): 0.1.0 runs, with its logon
+      # task. The rest of the job upgrades from that working 0.1.0.
+      - name: 0.1.0 again, repaired by an administrator - its service runs
+        shell: powershell
+        run: |
+          . $env:GK_HELPERS
+          $pythonDir = Split-Path -Parent $env:GK_PYTHON
+          $configPath = "$env:GK_DATA_DIR\config.toml"
+          $first = Invoke-E2EOldInstaller -OldRelease $env:GK_OLD_RELEASE -PythonExe $env:GK_PYTHON -LogBase "$env:GK_WORK\diag\install-0.1.0-again" -Arguments @(
+              '-UpstreamBaseUrl', $env:GK_UPSTREAM, '-TenantId', $env:GK_TENANT, '-ClientId', $env:GK_CLIENT, '-Scope', $env:GK_SCOPE,
+              '-ApiKeyHeaderMode', 'both', '-NonInteractive')
+          Assert-E2E ($first.ExitCode -ne 0) 'the 0.1.0 installer fails the same way on a clean machine'
+          $bytes = [System.IO.File]::ReadAllBytes($configPath)
+          Assert-E2E ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF) '... with the mark in config.toml'
+          [System.IO.File]::WriteAllBytes($configPath, [byte[]]($bytes[3..($bytes.Length - 1)]))
+          $second = Invoke-E2EOldInstaller -OldRelease $env:GK_OLD_RELEASE -PythonExe $env:GK_PYTHON -LogBase "$env:GK_WORK\diag\install-0.1.0-repaired" -Arguments @('-NonInteractive')
+          Assert-E2EEqual $second.ExitCode 0 'after the mark is removed, the 0.1.0 installer run again exits with 0'
+          Assert-E2E ($second.Output.Contains('Preserving existing')) '... keeping the configuration'
+          Assert-E2E ($second.Output.Contains('Installation Complete!')) '... and reports completion'
+          $snap = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
+          $snap | Format-List | Out-String | Write-Host
+          Assert-E2EEqual $snap.TaskExecute (Join-Path $pythonDir 'pythonw.exe') 'its logon task starts the machine-wide pythonw.exe'
+          Assert-E2EEqual $snap.TaskArguments "-m azure_ai_gatekeeper --config `"$configPath`" agent" '... with the 0.1.0 arguments'
+          Assert-E2EEqual ([string](Get-Service -Name 'AzureAIGatekeeper').Status) 'Running' 'its service runs'
+          $health = Wait-E2E -TimeoutSeconds 20 -Condition { Invoke-E2EHealth -Port ([int]$env:GK_PORT) }
+          Assert-E2EEqual $health.version '0.1.0' '... and answers the health endpoint as 0.1.0'
+          $hash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "GK_OLD_CONFIG_SHA256=$hash`n")
           Complete-E2EStep
 
       # CHANGELOG 0.2.0, "Behaviour changes": the service does not start with an http://
       # upstream or with verify_tls = false, and the installer checks a kept configuration
       # before it changes anything.
-      - name: Current installer over 0.1.0 - a configuration it would refuse stops it before anything is changed
+      - name: Current installer over running 0.1.0 - a configuration it would refuse stops it before anything is changed
         shell: powershell
         run: |
           . $env:GK_HELPERS
           $work = $env:GK_WORK
           $configPath = "$env:GK_DATA_DIR\config.toml"
           $original = [System.IO.File]::ReadAllBytes($configPath)
-          # GetString keeps the byte-order mark as U+FEFF and GetBytes writes it back.
           $originalText = [System.Text.Encoding]::UTF8.GetString($original)
           $cases = @(
               @{ Name = 'http-upstream'; From = "upstream_base_url = `"$env:GK_UPSTREAM`""; To = 'upstream_base_url = "http://ai-gateway.e2e.invalid"'
@@ -1251,11 +1292,10 @@ jobs:
               @{ Name = 'verify-tls-off'; From = 'verify_tls = true'; To = 'verify_tls = false'
                  Reason = 'proxy.verify_tls = false is not supported' })
           foreach ($case in $cases) {
-              Write-Host "Configuration of 0.1.0 with: $($case.To)"
+              Write-Host "0.1.0 configuration with: $($case.To)"
               if (-not $originalText.Contains($case.From)) { throw "config.toml does not contain '$($case.From)'." }
               [System.IO.File]::WriteAllBytes($configPath, [System.Text.Encoding]::UTF8.GetBytes($originalText.Replace($case.From, $case.To)))
               $before = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
-              $serviceBefore = [string](Get-Service -Name 'AzureAIGatekeeper').Status
               $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$work\diag\refused-$($case.Name)" -Arguments @(
                   '-PythonExe', $env:GK_PYTHON,
                   '-NssmSha256', $env:GK_NSSM_EXE_SHA256,
@@ -1269,82 +1309,29 @@ jobs:
               Assert-E2E (-not $result.Output.Contains('[2/6]')) '... before "[2/6] Stopping any previous installation"'
               $after = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
               Assert-E2EEqual ($after | ConvertTo-Json -Compress) ($before | ConvertTo-Json -Compress) 'service, NSSM parameters, logon task, config.toml, data folder access list and marker, program folder and machine-wide package are unchanged'
-              Assert-E2EEqual ([string](Get-Service -Name 'AzureAIGatekeeper').Status) $serviceBefore 'the service is in the state it was in'
+              $health = Invoke-E2EHealth -Port ([int]$env:GK_PORT)
+              Assert-E2EEqual $health.version '0.1.0' 'the 0.1.0 service is still running and answering'
               [System.IO.File]::WriteAllBytes($configPath, $original)
           }
           Assert-E2EEqual (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash $env:GK_OLD_CONFIG_SHA256 'the 0.1.0 configuration is restored as it was'
           Complete-E2EStep
 
-      - name: Current installer over 0.1.0 - data folder and configuration taken over, service replaced
+      - name: Current installer over running 0.1.0 - taken over, service and logon task replaced
         shell: powershell
         run: |
           . $env:GK_HELPERS
-          $work = $env:GK_WORK
-          $configPath = "$env:GK_DATA_DIR\config.toml"
-          $logDir = "$env:GK_DATA_DIR\logs"
-          $original = [System.IO.File]::ReadAllBytes($configPath)
-          $baseline = Get-E2EServiceLogBaseline -LogDir $logDir
-          $oldLogHashes = @{}
-          foreach ($name in $baseline.Keys) {
-              $bytes = [System.IO.File]::ReadAllBytes((Join-Path $logDir $name))
-              $oldLogHashes[$name] = [Convert]::ToBase64String([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes, 0, [int]$baseline[$name]))
-          }
-
-          $result = Invoke-E2EScript -Script "$env:GK_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -LogBase "$work\diag\install-upgrade" -Arguments @(
-              '-PythonExe', $env:GK_PYTHON,
-              '-NssmSha256', $env:GK_NSSM_EXE_SHA256,
-              '-NonInteractive')
-          $flat = ($result.Output + $result.Error) -replace "\r?\n", ''
-          Assert-E2EEqual $result.ExitCode 0 'the current installer exits with 0'
-          Assert-E2E ($result.Output.Contains('existing folder without a marker file is taken over (legacy-default)')) 'it takes over the unmarked 0.1.0 data folder (CHANGELOG: the default folder of an earlier release is accepted)'
-          Assert-E2E ($result.Output.Contains('the existing config.toml is kept')) 'it keeps the 0.1.0 configuration'
-          Assert-E2E ($flat.Contains('The existing config.toml started with a UTF-8 byte-order mark')) '... and says it removed the byte-order mark'
-          Assert-E2E ($result.Output.Contains("Removed existing service 'AzureAIGatekeeper'")) 'it removed the 0.1.0 service first'
-          Assert-E2E ($result.Output.Contains('Installation complete')) 'it reports completion'
-
-          $now = [System.IO.File]::ReadAllBytes($configPath)
-          $withoutMark = [byte[]]($original[3..($original.Length - 1)])
-          Assert-E2EEqual ([Convert]::ToBase64String($now)) ([Convert]::ToBase64String($withoutMark)) 'config.toml is the 0.1.0 file byte for byte, without the mark'
-          if ($result.ExitCode -eq 0) {
-              Assert-E2EInstalledState -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR -Port ([int]$env:GK_PORT) `
-                  -Upstream $env:GK_UPSTREAM -NssmSha256 $env:GK_NSSM_EXE_SHA256 -PackageVersion $env:GK_VERSION -ServiceLogBaseline $baseline
-          }
-          Assert-E2E (Test-Path -LiteralPath "$env:GK_DATA_DIR\.azure-ai-gatekeeper-data" -PathType Leaf) 'the data folder now carries the marker file'
-          foreach ($name in $baseline.Keys) {
-              $path = Join-Path $logDir $name
-              $kept = $false
-              if (Test-Path -LiteralPath $path -PathType Leaf) {
-                  $bytes = [System.IO.File]::ReadAllBytes($path)
-                  $kept = ($bytes.Length -ge $baseline[$name]) -and
-                      ([Convert]::ToBase64String([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes, 0, [int]$baseline[$name])) -eq $oldLogHashes[$name])
-              }
-              Assert-E2E $kept "the 0.1.0 log $name is kept; the new service appends to it"
-          }
-          $snap = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
-          Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'the 0.1.0 package stays in the machine-wide Python, unused (README: removed by hand)'
-          Assert-E2E (Test-Path -LiteralPath "$env:GK_OLD_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -PathType Leaf) 'untouched: the 0.1.0 release folder'
-          foreach ($gone in @('scripts\install-service-nssm.ps1', 'requirements-service.txt')) {
-              Assert-E2E (-not (Test-Path -LiteralPath (Join-Path $env:GK_INSTALL_DIR $gone))) "the program folder has no $gone (removed in 0.2.0)"
-          }
+          Invoke-E2EUpgradeOverOldRelease -Release $env:GK_RELEASE -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR `
+              -Port ([int]$env:GK_PORT) -Upstream $env:GK_UPSTREAM -NssmSha256 $env:GK_NSSM_EXE_SHA256 -PackageVersion $env:GK_VERSION `
+              -PythonExe $env:GK_PYTHON -OldRelease $env:GK_OLD_RELEASE -LogBase "$env:GK_WORK\diag\upgrade-from-running"
           Complete-E2EStep
 
-      - name: Uninstall -Purge after the upgrade
+      - name: Uninstall -Purge after the second upgrade
         shell: powershell
         run: |
           . $env:GK_HELPERS
-          $result = Invoke-E2EScript -Script "$env:GK_INSTALL_DIR\scripts\uninstall.ps1" -Arguments @('-Purge') -LogBase "$env:GK_WORK\diag\uninstall-purge"
-          Assert-E2EEqual $result.ExitCode 0 'the uninstaller exits with 0'
-          Assert-E2E (-not (Get-Service -Name 'AzureAIGatekeeper' -ErrorAction SilentlyContinue)) 'the service is gone'
-          Assert-E2E (-not (Get-ScheduledTask -TaskName 'AzureAIGatekeeper-UserAgent' -ErrorAction SilentlyContinue)) 'the logon task is gone'
-          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_INSTALL_DIR)) 'the program folder is gone'
-          Assert-E2E (-not (Test-Path -LiteralPath $env:GK_DATA_DIR)) 'the data folder taken over from 0.1.0 is gone (it now carries the marker)'
-          Assert-E2E ($result.Output.Contains('Packages installed into a machine-wide Python by releases that predate the virtual-environment layout')) 'the uninstaller lists the 0.1.0 package in the machine-wide Python as kept'
-          $snap = Get-E2EInstallationSnapshot -DataDir $env:GK_DATA_DIR -InstallDir $env:GK_INSTALL_DIR -BasePythonExe $env:GK_PYTHON
-          Assert-E2EEqual $snap.BasePythonPackage '0.1.0' '... and it is still there'
-          Assert-E2E (Test-Path -LiteralPath "$env:GK_OLD_RELEASE\scripts\Install-AzureAIGatekeeper.ps1" -PathType Leaf) 'untouched: the 0.1.0 release folder'
-          Assert-E2E (Test-Path -LiteralPath $env:GK_PYTHON -PathType Leaf) 'untouched: the machine-wide Python'
+          Invoke-E2EPurgeAfterUpgrade -InstallDir $env:GK_INSTALL_DIR -DataDir $env:GK_DATA_DIR -PythonExe $env:GK_PYTHON `
+              -OldRelease $env:GK_OLD_RELEASE -LogBase "$env:GK_WORK\diag\purge-2"
           Complete-E2EStep
-
       - name: Collect diagnostics
         if: failure()
         shell: powershell

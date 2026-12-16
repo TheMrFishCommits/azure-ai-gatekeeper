@@ -792,7 +792,7 @@ function Get-E2EInstallationSnapshot {
     if (Test-Path -LiteralPath $configPath -PathType Leaf) { $configHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash }
     $dataSddl = ''
     if (Test-Path -LiteralPath $DataDir) { $dataSddl = (Get-Acl -LiteralPath $DataDir).Sddl }
-    $basePackage = (& $BasePythonExe -I -c "import importlib.metadata as m`ntry: print(m.version('azure-ai-gatekeeper'))`nexcept m.PackageNotFoundError: print('not installed')" 2>$null)
+    $basePackage = (& $BasePythonExe -I -c "import importlib.metadata as m`ntry: print(m.version('azure-ai-gatekeeper'))`nexcept m.PackageNotFoundError: print('not installed')")
     $global:LASTEXITCODE = 0
     return [pscustomobject][ordered]@{
         ServiceExists      = [bool]$svc
@@ -807,6 +807,127 @@ function Get-E2EInstallationSnapshot {
         DataMarker         = (Test-Path -LiteralPath (Join-Path $DataDir '.azure-ai-gatekeeper-data'))
         ProgramFolder      = (Test-Path -LiteralPath $InstallDir)
         BasePythonPackage  = ([string]$basePackage).Trim()
+    }
+}
+
+function Invoke-E2EUpgradeOverOldRelease {
+    <#
+    Runs the current installer (release folder, -NonInteractive, no settings) over an
+    installation of 0.1.0 and checks the documented upgrade: the unmarked default data
+    folder is taken over, the configuration is kept (without a byte-order mark if it had
+    one), the old service is removed first, everything Assert-E2EInstalledState checks
+    holds, the data folder is marked, the old log files are kept, and the 0.1.0 package
+    stays in the machine-wide Python.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Release,
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$Upstream,
+        [Parameter(Mandatory = $true)][string]$NssmSha256,
+        [Parameter(Mandatory = $true)][string]$PackageVersion,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$LogBase,
+        [switch]$ExpectByteOrderMarkRemoved
+    )
+    $configPath = Join-Path $DataDir 'config.toml'
+    $logDir = Join-Path $DataDir 'logs'
+    $original = [System.IO.File]::ReadAllBytes($configPath)
+    $baseline = Get-E2EServiceLogBaseline -LogDir $logDir
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $oldLogHashes = @{}
+    foreach ($name in $baseline.Keys) {
+        $bytes = [System.IO.File]::ReadAllBytes((Join-Path $logDir $name))
+        $oldLogHashes[$name] = [Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$baseline[$name]))
+    }
+
+    $result = Invoke-E2EScript -Script (Join-Path $Release 'scripts\Install-AzureAIGatekeeper.ps1') -LogBase $LogBase -Arguments @(
+        '-PythonExe', $PythonExe, '-NssmSha256', $NssmSha256, '-NonInteractive')
+    # Warnings and errors may be wrapped at the console width; compare without line breaks.
+    $flat = ($result.Output + $result.Error) -replace "\r?\n", ''
+    Assert-E2EEqual $result.ExitCode 0 'the current installer exits with 0'
+    Assert-E2E ($result.Output.Contains('existing folder without a marker file is taken over (legacy-default)')) 'it takes over the unmarked 0.1.0 data folder (CHANGELOG 0.2.0: the default folder of an earlier release is accepted)'
+    Assert-E2E ($result.Output.Contains('the existing config.toml is kept')) 'it keeps the 0.1.0 configuration'
+    $bomWarning = $flat.Contains('The existing config.toml started with a UTF-8 byte-order mark')
+    if ($ExpectByteOrderMarkRemoved) {
+        Assert-E2E $bomWarning '... says it removed the byte-order mark'
+    } else {
+        Assert-E2E (-not $bomWarning) '... which has no byte-order mark to remove'
+    }
+    Assert-E2E ($result.Output.Contains("Removed existing service 'AzureAIGatekeeper'")) 'it removed the 0.1.0 service first'
+    Assert-E2E ($result.Output.Contains('Installation complete')) 'it reports completion'
+
+    $expected = $original
+    if ($ExpectByteOrderMarkRemoved) { $expected = [byte[]]($original[3..($original.Length - 1)]) }
+    $now = [System.IO.File]::ReadAllBytes($configPath)
+    Assert-E2EEqual ([Convert]::ToBase64String($now)) ([Convert]::ToBase64String($expected)) 'config.toml is the 0.1.0 file byte for byte (less the mark, if it had one)'
+    if ($result.ExitCode -eq 0) {
+        Assert-E2EInstalledState -InstallDir $InstallDir -DataDir $DataDir -Port $Port -Upstream $Upstream `
+            -NssmSha256 $NssmSha256 -PackageVersion $PackageVersion -ServiceLogBaseline $baseline
+    }
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $DataDir '.azure-ai-gatekeeper-data') -PathType Leaf) 'the data folder now carries the marker file'
+    foreach ($name in $baseline.Keys) {
+        $path = Join-Path $logDir $name
+        $kept = $false
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $kept = ($bytes.Length -ge $baseline[$name]) -and
+                ([Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$baseline[$name])) -eq $oldLogHashes[$name])
+        }
+        Assert-E2E $kept "the 0.1.0 log $name is kept; the new service appends to it"
+    }
+    $snap = Get-E2EInstallationSnapshot -DataDir $DataDir -InstallDir $InstallDir -BasePythonExe $PythonExe
+    Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'the 0.1.0 package stays in the machine-wide Python, unused (README: removed by hand)'
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -PathType Leaf) 'untouched: the 0.1.0 release folder'
+    foreach ($gone in @('scripts\install-service-nssm.ps1', 'requirements-service.txt')) {
+        Assert-E2E (-not (Test-Path -LiteralPath (Join-Path $InstallDir $gone))) "the program folder has no $gone (removed in 0.2.0)"
+    }
+}
+
+function Invoke-E2EPurgeAfterUpgrade {
+    <# Runs uninstall.ps1 -Purge from the program folder after an upgrade from 0.1.0 and checks what it removes and keeps. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$LogBase
+    )
+    $result = Invoke-E2EScript -Script (Join-Path $InstallDir 'scripts\uninstall.ps1') -Arguments @('-Purge') -LogBase $LogBase
+    Assert-E2EEqual $result.ExitCode 0 'the uninstaller exits with 0'
+    Assert-E2E (-not (Get-Service -Name 'AzureAIGatekeeper' -ErrorAction SilentlyContinue)) 'the service is gone'
+    Assert-E2E (-not (Get-ScheduledTask -TaskName 'AzureAIGatekeeper-UserAgent' -ErrorAction SilentlyContinue)) 'the logon task is gone'
+    Assert-E2E (-not (Test-Path -LiteralPath $InstallDir)) 'the program folder is gone'
+    Assert-E2E (-not (Test-Path -LiteralPath $DataDir)) 'the data folder taken over from 0.1.0 is gone (it carries the marker now)'
+    Assert-E2E ($result.Output.Contains('Packages installed into a machine-wide Python by releases that predate the virtual-environment layout')) 'the uninstaller lists the 0.1.0 package in the machine-wide Python as kept'
+    $snap = Get-E2EInstallationSnapshot -DataDir $DataDir -InstallDir $InstallDir -BasePythonExe $PythonExe
+    Assert-E2EEqual $snap.BasePythonPackage '0.1.0' '... and it is still there'
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -PathType Leaf) 'untouched: the 0.1.0 release folder'
+    Assert-E2E (Test-Path -LiteralPath $PythonExe -PathType Leaf) 'untouched: the machine-wide Python'
+}
+
+function Invoke-E2EOldInstaller {
+    <#
+    Runs the 0.1.0 installer from its release folder the way its README says (Windows
+    PowerShell 5.1, the unattended command line), with the machine-wide Python first on
+    PATH, which is where that installer looks for python.exe.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$LogBase,
+        [string[]]$Arguments = @()
+    )
+    $pythonDir = Split-Path -Parent $PythonExe
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$pythonDir;$pythonDir\Scripts;$savedPath"
+        Assert-E2EEqual (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source $PythonExe 'python.exe on PATH is the machine-wide Python'
+        return (Invoke-E2EScript -Script (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -LogBase $LogBase -Arguments $Arguments)
+    } finally {
+        $env:PATH = $savedPath
     }
 }
 
