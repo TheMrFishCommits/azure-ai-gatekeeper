@@ -166,7 +166,7 @@ sequenceDiagram
 
 ## Flow 5: Upstream 401 Token Refresh & Conditional Access Claims Challenge
 
-If Azure AI Gateway rejects a token with `401 Unauthorized` (for example, the token expired right on the boundary or Continuous Access Evaluation issued a `claims="..."` challenge), the proxy automatically asks the user's agent to force-refresh once and transparently replays the request.
+If Azure AI Gateway rejects a token with `401 Unauthorized` (for example, the token expired right on the boundary or Continuous Access Evaluation issued a `claims="..."` challenge), the proxy automatically asks the user's agent to force-refresh once and transparently replays the request. The challenge arrives base64-encoded; the proxy decodes it to the JSON object that MSAL sends to Microsoft Entra ID as the `claims` parameter, and drops a challenge that does not decode to a JSON object (the refresh then happens without claims).
 
 ```mermaid
 sequenceDiagram
@@ -182,8 +182,8 @@ sequenceDiagram
     Proxy->>APIM: HTTPS POST (Bearer JWT v1 + APIM Key)
     APIM-->>Proxy: 401 Unauthorized (WWW-Authenticate: Bearer claims="eyJ...")
 
-    Note over Proxy: retry_on_upstream_401 = true -> extract claims challenge
-    Proxy->>Agent: get_token (force_refresh=true, claims_challenge="eyJ...")
+    Note over Proxy: retry_on_upstream_401 = true -> decode the base64 claims challenge to JSON
+    Proxy->>Agent: get_token (force_refresh=true, claims_challenge='{"access_token":{...}}')
     Agent-->>Proxy: Fresh JWT v2 (refreshed via MSAL)
     Proxy->>APIM: Replay HTTPS POST (Bearer JWT v2 + APIM Key)
     APIM-->>Proxy: 200 OK

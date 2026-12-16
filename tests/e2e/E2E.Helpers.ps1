@@ -299,11 +299,11 @@ function Register-E2EUserTask {
     }
 }
 
-function Invoke-E2EAsUser {
+function Start-E2EAsUser {
     <#
-    Runs one command line as the test user, through the task registered for that purpose
-    (it executes <ControlDir>\<RunFile>). Standard output and standard error go to
-    <OutDir>\<Id>.log. Returns the exit code and the output text.
+    Starts one command line as a test user, through the task registered for that purpose
+    (it executes <ControlDir>\<RunFile>), and returns without waiting. Standard output and
+    standard error go to <OutDir>\<Id>.log. Pass the result to Wait-E2EAsUser.
 
     <ControlDir> is writable by administrators only, so the test user cannot change what
     the task runs; <OutDir> is where the test user may write.
@@ -314,8 +314,7 @@ function Invoke-E2EAsUser {
         [Parameter(Mandatory = $true)][string]$TaskName,
         [Parameter(Mandatory = $true)][string]$ControlDir,
         [Parameter(Mandatory = $true)][string]$OutDir,
-        [string]$RunFile = 'run.cmd',
-        [int]$TimeoutSeconds = 180
+        [string]$RunFile = 'run.cmd'
     )
     $logFile = Join-Path $OutDir "$Id.log"
     $exitFile = Join-Path $OutDir "$Id.exit"
@@ -329,21 +328,39 @@ function Invoke-E2EAsUser {
         ('> "{0}" echo %errorlevel%' -f $exitFile)
     )
     [System.IO.File]::WriteAllLines((Join-Path $ControlDir $RunFile), $lines, [System.Text.Encoding]::ASCII)
-
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    return [pscustomobject]@{ Id = $Id; TaskName = $TaskName; LogFile = $logFile; ExitFile = $exitFile }
+}
+
+function Wait-E2EAsUser {
+    <# Waits for a command started with Start-E2EAsUser; returns its exit code and output text. #>
+    param([Parameter(Mandatory = $true)]$Run, [int]$TimeoutSeconds = 180)
+    $exitFile = $Run.ExitFile
     $done = Wait-E2E -TimeoutSeconds $TimeoutSeconds -Condition { (Read-E2ETextFile -Path $exitFile).Trim() -match '^-?\d+$' }
     if (-not $done) {
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-        $state = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
-        $partial = ''
-        if (Test-Path -LiteralPath $logFile) { $partial = (Get-Content -LiteralPath $logFile -Raw -ErrorAction SilentlyContinue) }
-        throw ("Command '$Id' run as the test user did not finish within $TimeoutSeconds s " +
+        $info = Get-ScheduledTaskInfo -TaskName $Run.TaskName -ErrorAction SilentlyContinue
+        $state = (Get-ScheduledTask -TaskName $Run.TaskName -ErrorAction SilentlyContinue).State
+        $partial = Read-E2ETextFile -Path $Run.LogFile
+        throw ("Command '$($Run.Id)' run as a test user did not finish within $TimeoutSeconds s " +
             "(task state: $state; last task result: 0x{0:X}). Output so far:`n{1}" -f [int64]$info.LastTaskResult, $partial)
     }
     $exitCode = [int]((Read-E2ETextFile -Path $exitFile).Trim())
-    $output = ''
-    if (Test-Path -LiteralPath $logFile) { $output = [string](Get-Content -LiteralPath $logFile -Raw) }
-    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = (Read-E2ETextFile -Path $Run.LogFile) }
+}
+
+function Invoke-E2EAsUser {
+    <# Start-E2EAsUser followed by Wait-E2EAsUser: runs one command line as a test user and waits for it. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $true)][string]$CommandLine,
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][string]$ControlDir,
+        [Parameter(Mandatory = $true)][string]$OutDir,
+        [string]$RunFile = 'run.cmd',
+        [int]$TimeoutSeconds = 180
+    )
+    $run = Start-E2EAsUser -Id $Id -CommandLine $CommandLine -TaskName $TaskName -ControlDir $ControlDir -OutDir $OutDir -RunFile $RunFile
+    return (Wait-E2EAsUser -Run $run -TimeoutSeconds $TimeoutSeconds)
 }
 
 # ---------------------------------------------------------------------------
@@ -408,14 +425,215 @@ function Read-E2ETextFile {
     return [string]$text
 }
 
-function Get-E2EServiceLogText {
-    <# Everything the service has logged (NSSM writes its standard error and output to files). #>
+function Read-E2EFileBytes {
+    <#
+    The bytes of a file that another process may hold open for writing (NSSM keeps the
+    service's log files open; File.ReadAllBytes refuses to share with a writer).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try {
+        $buffer = New-Object System.IO.MemoryStream
+        $stream.CopyTo($buffer)
+        return , $buffer.ToArray()
+    } finally { $stream.Dispose() }
+}
+
+function Get-E2EBytesHash {
+    <# SHA-256 (base64) of the first $Count bytes. #>
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes, [Parameter(Mandatory = $true)][int64]$Count)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($sha.ComputeHash($Bytes, 0, [int]$Count)) } finally { $sha.Dispose() }
+}
+
+function Get-E2EServiceLogBaseline {
+    <#
+    Length and SHA-256 of every service log file now, for Get-E2EServiceLogText -Baseline
+    and Test-E2EServiceLogKept.
+    #>
     param([Parameter(Mandatory = $true)][string]$LogDir)
+    $baseline = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue)) {
+        $bytes = Read-E2EFileBytes -Path $f.FullName
+        $baseline[$f.Name] = @{ Length = [int64]$bytes.Length; Sha256 = (Get-E2EBytesHash -Bytes $bytes -Count $bytes.Length) }
+    }
+    return $baseline
+}
+
+function Get-E2EServiceLogText {
+    <#
+    Everything the service has logged (NSSM writes its standard error and output to files).
+    With -Baseline (from Get-E2EServiceLogBaseline), only what was written since: NSSM
+    appends to the files of an earlier installation, and renames them when it rotates them
+    at a start. A file that starts with what the baseline recorded for any file (under its
+    name or, rotated, under another) is read from the end of that content; any other file
+    is read whole.
+    #>
+    param([Parameter(Mandatory = $true)][string]$LogDir, [hashtable]$Baseline = $null)
     $text = ''
     foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        $text += (Read-E2ETextFile -Path $f.FullName)
+        $bytes = [byte[]]@()
+        try { $bytes = Read-E2EFileBytes -Path $f.FullName } catch { Write-Host "        cannot read $($f.Name): $($_.Exception.Message)"; continue }
+        $offset = [int64]0
+        if ($null -ne $Baseline) {
+            foreach ($before in $Baseline.Values) {
+                if ($before.Length -gt $offset -and $bytes.Length -ge $before.Length -and
+                    (Get-E2EBytesHash -Bytes $bytes -Count $before.Length) -eq $before.Sha256) {
+                    $offset = $before.Length
+                }
+            }
+        }
+        if ($bytes.Length -gt $offset) {
+            $text += [System.Text.Encoding]::UTF8.GetString($bytes, [int]$offset, [int]($bytes.Length - $offset))
+        }
     }
     return $text
+}
+
+function Test-E2EServiceLogKept {
+    <#
+    Whether what a baseline file held is still in the log folder: at the start of the file
+    of that name, or of another one (NSSM of 0.1.0 rotates files on start, renaming them).
+    #>
+    param([Parameter(Mandatory = $true)][string]$LogDir, [Parameter(Mandatory = $true)][hashtable]$Entry)
+    foreach ($f in @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue)) {
+        if ($f.Length -lt $Entry.Length) { continue }
+        $bytes = Read-E2EFileBytes -Path $f.FullName
+        if ($bytes.Length -ge $Entry.Length -and (Get-E2EBytesHash -Bytes $bytes -Count $Entry.Length) -eq $Entry.Sha256) { return $true }
+    }
+    return $false
+}
+
+function Get-E2ESha256Hex {
+    <# SHA-256 of a string's UTF-8 bytes, as lower-case hex (what the stand-ins record instead of values). #>
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+    } finally { $sha.Dispose() }
+    return (-join ($hash | ForEach-Object { $_.ToString('x2') }))
+}
+
+function Read-E2EJsonLines {
+    <# One object per non-empty line of a JSON-lines file (none if the file is missing). #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $result = @()
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8)) {
+            if ($line.Trim()) { $result += ($line | ConvertFrom-Json) }
+        }
+    }
+    return $result
+}
+
+# ---------------------------------------------------------------------------
+# Name resolution for the stand-in sign-in service
+# ---------------------------------------------------------------------------
+
+$script:E2EHostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+$script:E2EHostsTag = '# azure-ai-gatekeeper e2e stand-in'
+
+function Add-E2EHostsEntries {
+    <#
+    Points a host name at the loopback addresses for this machine (hosts file), tagged so
+    that Remove-E2EHostsEntries takes out exactly these lines. FOR DISPOSABLE CI MACHINES ONLY.
+    #>
+    param([Parameter(Mandatory = $true)][string]$HostName)
+    $lines = @("127.0.0.1 $HostName $script:E2EHostsTag", "::1 $HostName $script:E2EHostsTag")
+    $existing = [System.IO.File]::ReadAllText($script:E2EHostsFile)
+    $prefix = ''
+    if ($existing.Length -gt 0 -and -not $existing.EndsWith("`n")) { $prefix = "`r`n" }
+    [System.IO.File]::AppendAllText($script:E2EHostsFile, $prefix + ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
+    & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+}
+
+function Remove-E2EHostsEntries {
+    <# Removes the lines Add-E2EHostsEntries added. #>
+    if (-not (Test-Path -LiteralPath $script:E2EHostsFile -PathType Leaf)) { return }
+    $kept = @([System.IO.File]::ReadAllLines($script:E2EHostsFile) | Where-Object { -not $_.EndsWith($script:E2EHostsTag) })
+    [System.IO.File]::WriteAllLines($script:E2EHostsFile, [string[]]$kept, [System.Text.Encoding]::ASCII)
+    & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+}
+
+# ---------------------------------------------------------------------------
+# Release folder
+# ---------------------------------------------------------------------------
+
+function Initialize-E2ERelease {
+    <#
+    What the README "Prerequisites" ask an administrator for, under a folder only
+    administrators can write to: a machine-wide Python (a copy of the runner's Python),
+    the release package (built wheel, scripts, lock file, tests\e2e) and nssm.exe from the
+    pinned NSSM archive, checked by SHA-256 before anything is taken from it.
+    Run from the repository checkout. Returns the version of the wheel and the SHA-256 of
+    nssm.exe.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$Release,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$NssmPackageVersion,
+        [Parameter(Mandatory = $true)][string]$NssmZipName,
+        [Parameter(Mandatory = $true)][string]$NssmZipSha256,
+        [string]$NssmExeSha256 = '',
+        [Parameter(Mandatory = $true)][string]$DownloadDir
+    )
+    $ProgressPreference = 'SilentlyContinue'
+    New-Item -ItemType Directory -Path $Root, $Release -Force | Out-Null
+
+    # Python: the runner's Python sits in a folder standard users can write to, which the
+    # installer refuses. A copy under Program Files stands in for a machine-wide installation.
+    $pythonDir = Split-Path -Parent $PythonExe
+    $basePrefix = (& python -c "import sys; print(sys.base_prefix)").Trim()
+    & "$env:SystemRoot\System32\robocopy.exe" $basePrefix $pythonDir /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Copying Python from '$basePrefix' failed (robocopy exit code $LASTEXITCODE)." }
+    $pythonVersion = (& $PythonExe -I -c "import sys, ssl, venv; print(sys.version.split()[0])").Trim()
+    if ($LASTEXITCODE -ne 0) { throw "The copied Python does not start." }
+    Write-Host "Python $pythonVersion copied from $basePrefix to $pythonDir"
+
+    # The release: what the README says a release package holds, plus tests\e2e.
+    foreach ($name in @('Install-Windows.cmd', 'Uninstall-Windows.cmd', 'Check-MyProxy.cmd', 'config.example.toml', 'README.md', 'LICENSE')) {
+        Copy-Item -LiteralPath $name -Destination $Release
+    }
+    New-Item -ItemType Directory -Path "$Release\scripts", "$Release\requirements", "$Release\dist", "$Release\tools", "$Release\tests\e2e" -Force | Out-Null
+    Copy-Item -Path 'scripts\*.ps1' -Destination "$Release\scripts"
+    Copy-Item -Path 'requirements\agent.txt' -Destination "$Release\requirements"
+    Copy-Item -Path 'tests\e2e\*' -Destination "$Release\tests\e2e"
+    $wheels = @(Get-ChildItem -Path 'dist\azure_ai_gatekeeper-*.whl')
+    if ($wheels.Count -ne 1) { throw "Expected exactly one wheel in dist\, found $($wheels.Count)." }
+    Copy-Item -LiteralPath $wheels[0].FullName -Destination "$Release\dist"
+    $version = ($wheels[0].Name -split '-')[1]
+
+    # NSSM, pinned by version and verified by SHA-256 before anything is taken from it.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $package = Join-Path $DownloadDir 'nssm-package.zip'
+    $archivePath = Join-Path $DownloadDir $NssmZipName
+    Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/NSSM/$NssmPackageVersion" -OutFile $package -UseBasicParsing
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
+    try {
+        $entry = @($zip.Entries | Where-Object { $_.FullName -eq "tools/$NssmZipName" })
+        if ($entry.Count -ne 1) { throw "The NSSM package does not contain tools/$NssmZipName." }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $archivePath, $true)
+    } finally { $zip.Dispose() }
+    $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($archiveHash -ne $NssmZipSha256) {
+        throw "$NssmZipName has SHA-256 $archiveHash, expected $NssmZipSha256. Nothing was taken from it."
+    }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+    try {
+        $entry = @($zip.Entries | Where-Object { $_.FullName -match '(^|/)win64/nssm\.exe$' })
+        if ($entry.Count -ne 1) { throw "Expected one win64/nssm.exe in $NssmZipName, found $($entry.Count)." }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], "$Release\tools\nssm.exe", $true)
+    } finally { $zip.Dispose() }
+    $nssmHash = (Get-FileHash -LiteralPath "$Release\tools\nssm.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "NSSM archive SHA-256 : $archiveHash (matches the pinned value)"
+    Write-Host "nssm.exe SHA-256     : $nssmHash"
+    if ($NssmExeSha256 -and $nssmHash -ne $NssmExeSha256) {
+        throw "win64\nssm.exe has SHA-256 $nssmHash, expected $NssmExeSha256."
+    }
+    return [pscustomobject]@{ Version = $version; NssmSha256 = $nssmHash; PythonVersion = $pythonVersion }
 }
 
 function Get-E2EStandinRequests {
@@ -483,7 +701,12 @@ function Assert-E2EInstalledState {
         [Parameter(Mandatory = $true)][string]$NssmSha256,
         [Parameter(Mandatory = $true)][string]$PackageVersion,
         [string]$ServiceName = 'AzureAIGatekeeper',
-        [string]$TaskName = 'AzureAIGatekeeper-UserAgent'
+        [string]$TaskName = 'AzureAIGatekeeper-UserAgent',
+        # What an earlier installation left in the log files, from Get-E2EServiceLogBaseline.
+        [hashtable]$ServiceLogBaseline = $null,
+        # Log text of the earlier installation that may still be written after the baseline
+        # (a regex); removed before the traceback check and reported.
+        [string]$EarlierServiceLogPattern = ''
     )
     $sy = $script:E2ESidSystem
     $ba = $script:E2ESidAdministrators
@@ -587,13 +810,174 @@ function Assert-E2EInstalledState {
 
     Write-Host "Service log"
     $logText = Wait-E2E -TimeoutSeconds 15 -Condition {
-        $t = Get-E2EServiceLogText -LogDir $logDir
+        $t = Get-E2EServiceLogText -LogDir $logDir -Baseline $ServiceLogBaseline
         if ($t.Contains("listening on http://127.0.0.1:$Port")) { $t }
     }
     Assert-E2E $logText "service log reports the IPv4 loopback listener on port $Port"
     if ($logText) {
         Assert-E2E ($logText.Contains("listening on http://::1:$Port")) 'service log reports the IPv6 loopback listener'
+        if ($EarlierServiceLogPattern) {
+            $earlier = [regex]::Matches($logText, $EarlierServiceLogPattern).Count
+            Write-Host "        output of the earlier installation written after the baseline: $earlier time(s)"
+            $logText = [regex]::Replace($logText, $EarlierServiceLogPattern, '')
+        }
         Assert-E2E (-not ($logText -match 'Traceback')) 'service log holds no traceback'
+    }
+}
+
+function Get-E2EInstallationSnapshot {
+    <#
+    What an installer could change, in a form that compares as text: the service and what
+    NSSM starts, the logon task's program, the configuration's bytes, the data folder's
+    owner, access list and marker, whether the program folder exists, and the version of
+    the package installed into the machine-wide Python (releases before 0.2.0 put it there).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$BasePythonExe,
+        [string]$ServiceName = 'AzureAIGatekeeper',
+        [string]$TaskName = 'AzureAIGatekeeper-UserAgent'
+    )
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    $params = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters" -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $configPath = Join-Path $DataDir 'config.toml'
+    $configHash = ''
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) { $configHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash }
+    $dataSddl = ''
+    if (Test-Path -LiteralPath $DataDir) { $dataSddl = (Get-Acl -LiteralPath $DataDir).Sddl }
+    $basePackage = (& $BasePythonExe -I -c "import importlib.metadata as m`ntry: print(m.version('azure-ai-gatekeeper'))`nexcept m.PackageNotFoundError: print('not installed')")
+    $global:LASTEXITCODE = 0
+    return [pscustomobject][ordered]@{
+        ServiceExists      = [bool]$svc
+        ServicePathName    = [string]$svc.PathName
+        ServiceStartName   = [string]$svc.StartName
+        NssmApplication    = [string]$params.Application
+        NssmAppParameters  = [string]$params.AppParameters
+        TaskExecute        = [string]$(if ($task) { $task.Actions[0].Execute } else { '' })
+        TaskArguments      = [string]$(if ($task) { $task.Actions[0].Arguments } else { '' })
+        ConfigSha256       = $configHash
+        DataFolderSddl     = $dataSddl
+        DataMarker         = (Test-Path -LiteralPath (Join-Path $DataDir '.azure-ai-gatekeeper-data'))
+        ProgramFolder      = (Test-Path -LiteralPath $InstallDir)
+        BasePythonPackage  = ([string]$basePackage).Trim()
+    }
+}
+
+function Invoke-E2EUpgradeOverOldRelease {
+    <#
+    Runs the current installer (release folder, -NonInteractive, no settings) over an
+    installation of 0.1.0 and checks the documented upgrade: the unmarked default data
+    folder is taken over, the configuration is kept (without a byte-order mark if it had
+    one), the old service is removed first, everything Assert-E2EInstalledState checks
+    holds, the data folder is marked, the old log files are kept, and the 0.1.0 package
+    stays in the machine-wide Python.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Release,
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$Upstream,
+        [Parameter(Mandatory = $true)][string]$NssmSha256,
+        [Parameter(Mandatory = $true)][string]$PackageVersion,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$LogBase,
+        [switch]$ExpectByteOrderMarkRemoved
+    )
+    $configPath = Join-Path $DataDir 'config.toml'
+    $logDir = Join-Path $DataDir 'logs'
+    $original = [System.IO.File]::ReadAllBytes($configPath)
+    $baseline = Get-E2EServiceLogBaseline -LogDir $logDir
+    Write-Host "        service log files before the upgrade: $((@($baseline.Keys | Sort-Object | ForEach-Object { "$_ ($($baseline[$_].Length) bytes)" })) -join ', ')"
+    # A 0.1.0 service that cannot read its configuration is restarted by NSSM until the
+    # installer removes it, and may log its traceback once more after the baseline.
+    $earlierPattern = ''
+    if ($ExpectByteOrderMarkRemoved) {
+        $earlierPattern = '(?s)Traceback \(most recent call last\):.*?tomllib\.TOMLDecodeError: Invalid statement \(at line 1, column 1\)\r?\n?'
+    }
+
+    $result = Invoke-E2EScript -Script (Join-Path $Release 'scripts\Install-AzureAIGatekeeper.ps1') -LogBase $LogBase -Arguments @(
+        '-PythonExe', $PythonExe, '-NssmSha256', $NssmSha256, '-NonInteractive')
+    # Warnings and errors may be wrapped at the console width; compare without line breaks.
+    $flat = ($result.Output + $result.Error) -replace "\r?\n", ''
+    Assert-E2EEqual $result.ExitCode 0 'the current installer exits with 0'
+    Assert-E2E ($result.Output.Contains('existing folder without a marker file is taken over (legacy-default)')) 'it takes over the unmarked 0.1.0 data folder (CHANGELOG 0.2.0: the default folder of an earlier release is accepted)'
+    Assert-E2E ($result.Output.Contains('the existing config.toml is kept')) 'it keeps the 0.1.0 configuration'
+    $bomWarning = $flat.Contains('The existing config.toml started with a UTF-8 byte-order mark')
+    if ($ExpectByteOrderMarkRemoved) {
+        Assert-E2E $bomWarning '... says it removed the byte-order mark'
+    } else {
+        Assert-E2E (-not $bomWarning) '... which has no byte-order mark to remove'
+    }
+    Assert-E2E ($result.Output.Contains("Removed existing service 'AzureAIGatekeeper'")) 'it removed the 0.1.0 service first'
+    Assert-E2E ($result.Output.Contains('Installation complete')) 'it reports completion'
+
+    $expected = $original
+    if ($ExpectByteOrderMarkRemoved) { $expected = [byte[]]($original[3..($original.Length - 1)]) }
+    $now = [System.IO.File]::ReadAllBytes($configPath)
+    Assert-E2EEqual ([Convert]::ToBase64String($now)) ([Convert]::ToBase64String($expected)) 'config.toml is the 0.1.0 file byte for byte (less the mark, if it had one)'
+    if ($result.ExitCode -eq 0) {
+        Assert-E2EInstalledState -InstallDir $InstallDir -DataDir $DataDir -Port $Port -Upstream $Upstream `
+            -NssmSha256 $NssmSha256 -PackageVersion $PackageVersion -ServiceLogBaseline $baseline -EarlierServiceLogPattern $earlierPattern
+    }
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $DataDir '.azure-ai-gatekeeper-data') -PathType Leaf) 'the data folder now carries the marker file'
+    Write-Host "        service log files after the upgrade: $((@(Get-ChildItem -LiteralPath $logDir -File | Sort-Object Name | ForEach-Object { "$($_.Name) ($($_.Length) bytes)" })) -join ', ')"
+    foreach ($name in @($baseline.Keys | Sort-Object)) {
+        Assert-E2E (Test-E2EServiceLogKept -LogDir $logDir -Entry $baseline[$name]) "what the 0.1.0 log $name held is still in the log folder"
+    }
+    $snap = Get-E2EInstallationSnapshot -DataDir $DataDir -InstallDir $InstallDir -BasePythonExe $PythonExe
+    Assert-E2EEqual $snap.BasePythonPackage '0.1.0' 'the 0.1.0 package stays in the machine-wide Python, unused (README: removed by hand)'
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -PathType Leaf) 'untouched: the 0.1.0 release folder'
+    foreach ($gone in @('scripts\install-service-nssm.ps1', 'requirements-service.txt')) {
+        Assert-E2E (-not (Test-Path -LiteralPath (Join-Path $InstallDir $gone))) "the program folder has no $gone (removed in 0.2.0)"
+    }
+}
+
+function Invoke-E2EPurgeAfterUpgrade {
+    <# Runs uninstall.ps1 -Purge from the program folder after an upgrade from 0.1.0 and checks what it removes and keeps. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$LogBase
+    )
+    $result = Invoke-E2EScript -Script (Join-Path $InstallDir 'scripts\uninstall.ps1') -Arguments @('-Purge') -LogBase $LogBase
+    Assert-E2EEqual $result.ExitCode 0 'the uninstaller exits with 0'
+    Assert-E2E (-not (Get-Service -Name 'AzureAIGatekeeper' -ErrorAction SilentlyContinue)) 'the service is gone'
+    Assert-E2E (-not (Get-ScheduledTask -TaskName 'AzureAIGatekeeper-UserAgent' -ErrorAction SilentlyContinue)) 'the logon task is gone'
+    Assert-E2E (-not (Test-Path -LiteralPath $InstallDir)) 'the program folder is gone'
+    Assert-E2E (-not (Test-Path -LiteralPath $DataDir)) 'the data folder taken over from 0.1.0 is gone (it carries the marker now)'
+    Assert-E2E ($result.Output.Contains('Packages installed into a machine-wide Python by releases that predate the virtual-environment layout')) 'the uninstaller lists the 0.1.0 package in the machine-wide Python as kept'
+    $snap = Get-E2EInstallationSnapshot -DataDir $DataDir -InstallDir $InstallDir -BasePythonExe $PythonExe
+    Assert-E2EEqual $snap.BasePythonPackage '0.1.0' '... and it is still there'
+    Assert-E2E (Test-Path -LiteralPath (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -PathType Leaf) 'untouched: the 0.1.0 release folder'
+    Assert-E2E (Test-Path -LiteralPath $PythonExe -PathType Leaf) 'untouched: the machine-wide Python'
+}
+
+function Invoke-E2EOldInstaller {
+    <#
+    Runs the 0.1.0 installer from its release folder the way its README says (Windows
+    PowerShell 5.1, the unattended command line), with the machine-wide Python first on
+    PATH, which is where that installer looks for python.exe.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$OldRelease,
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$LogBase,
+        [string[]]$Arguments = @()
+    )
+    $pythonDir = Split-Path -Parent $PythonExe
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$pythonDir;$pythonDir\Scripts;$savedPath"
+        Assert-E2EEqual (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source $PythonExe 'python.exe on PATH is the machine-wide Python'
+        return (Invoke-E2EScript -Script (Join-Path $OldRelease 'scripts\Install-AzureAIGatekeeper.ps1') -LogBase $LogBase -Arguments $Arguments)
+    } finally {
+        $env:PATH = $savedPath
     }
 }
 

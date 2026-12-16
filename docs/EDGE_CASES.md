@@ -14,9 +14,10 @@ Conventions used in the tables:
 - "Parse-checked" means the script is checked for syntax in CI but that step has not been
   run for real.
 - "Install job" refers to the `install-e2e` job in `.github/workflows/ci.yml`, which runs
-  the installer, the service, an agent under a standard user account and the uninstaller
-  on a hosted runner. What it does and does not exercise is listed at the end of this
-  document.
+  the installer, the service, agents under two standard user accounts (signed in to a
+  stand-in sign-in service) and the uninstaller on a hosted runner. "Upgrade job" refers
+  to the `upgrade-e2e` job, which installs 0.1.0 and runs the current installer over it.
+  What they do and do not exercise is listed at the end of this document.
 - Everything is described at design level.
 
 One service, running as LocalSystem, listens on loopback for every user of the host. For
@@ -90,9 +91,9 @@ shared service.
 |---|---|---|---|
 | `.` or `..` path segments, including encoded (three layers), encoded separators, backslash and `;parameter` forms | 400 before a token is requested. | `proxy_service.has_dot_segment` | `test_dot_segments_are_detected_in_every_spelling`, `test_paths_with_dot_segments_are_refused` |
 | An absolute-form request target (`GET http://host/...`) | 400. | `proxy_service._dispatch` | `test_non_origin_form_request_target_is_refused` |
-| The harness's API key arrives as bearer token, `x-api-key`, `api-key` or query parameter | Moved to the gateway's key header; a key in the query is removed from the URL. | header mapping | `TestHeaders` (4 tests) |
+| The harness's API key arrives as bearer token, `x-api-key`, `api-key` or query parameter | Moved to the gateway's key header; a key in the query is removed from the URL. | header mapping | `TestHeaders` (4 tests); install job, through the installed service, every style including `x-goog-api-key` |
 | No API key although one is required | 401, no token requested. | same | `test_missing_api_key_returns_401` |
-| The gateway answers 401 with a claims challenge | One forced refresh with those claims, one retry. | `proxy_service` | `test_upstream_401_triggers_force_refresh_with_claims_and_retries` |
+| The gateway answers 401 with a claims challenge | One forced refresh with those claims, one retry. The base64 challenge is decoded to the JSON object MSAL passes to the sign-in service; a challenge that is not base64 of a JSON object (or is over 8192 characters) is dropped and the refresh happens without claims. | `proxy_service._extract_claims_challenge` | `test_upstream_401_triggers_force_refresh_with_claims_and_retries`, `test_claims_challenge_is_decoded_or_dropped`; install job, with MSAL redeeming the refresh token |
 | The upstream fails, or sends less than it announced, after the response has started | The client connection is reset; no second response is written into the stream, and a short body is not left looking complete. | `proxy_service._abort_connection` | `test_no_second_response_head_and_the_connection_is_dropped`, `test_http_client_sees_a_failed_response` |
 | The gateway's response declares both `Transfer-Encoding: chunked` and `Content-Length` | Passed on as chunked: the body is read as chunked, so the declared length does not describe it and is dropped. The client gets a complete chunked response and the connection stays usable. | `proxy_service._forward_upstream_response` | `test_response_is_forwarded_as_chunked_without_the_stale_length` |
 | A header value from the client is not valid for forwarding | Generic 400; the value (which may be a key) is not echoed into a log or traceback. | `proxy_service` | covered by `test_debug_logs_never_contain_keys_or_tokens` |
@@ -113,18 +114,19 @@ shared service.
 
 The installer, uninstaller and logon-task scripts need administrator rights. Their helper
 functions are exercised by `scripts/tests/Test-InstallHelpers.ps1` against temporary
-folders; the scripts as a whole are parse-checked, not run, in CI.
+folders; the scripts as a whole are parse-checked, and run on one configuration by the
+install and upgrade jobs (see the end of this document).
 
 | Situation | What happens | Code | Test |
 |---|---|---|---|
-| The config is written by Windows PowerShell 5.1, whose UTF-8 output starts with a byte-order mark the service cannot parse | The file is written without one, checked, and loaded once with the installed package before the service is started. A kept config that has one is repaired. | `Write-GkUtf8NoBom`, `Remove-GkUtf8Bom` | helper self-test |
+| The config is written by Windows PowerShell 5.1, whose UTF-8 output starts with a byte-order mark the service cannot parse | The file is written without one, checked, and loaded once with the installed package before the service is started. A kept config that has one is repaired. | `Write-GkUtf8NoBom`, `Remove-GkUtf8Bom` | helper self-test; upgrade job (0.1.0 wrote its config with the mark; the upgrade removes it) |
 | The data folder already exists with entries that let users write | Owner is set to Administrators and the access list is replaced (not merged) with a protected one; the result is read back and any difference aborts the install. Users can traverse the folder and read `config.toml`, nothing else. | `Set-GkProtectedAcl`, `Protect-GkDataDirectory` | helper self-test |
 | The data folder, or something in it, is a link | The install aborts. | same | helper self-test |
 | The data folder was created beforehand by a standard user | Not adopted: a folder whose owner is not SYSTEM, Administrators or TrustedInstaller is moved aside under a timestamped name and a fresh one is created. | `Move-GkDirectoryAside`, `Test-GkOwnerTrusted` | helper self-test; call site parse-checked |
 | `-ProgramDataDir` is mistyped and names a system folder, a drive root or someone's data | Refused by install and by purge. The folder must be new, empty, or carry the marker file an earlier install wrote; system locations, their parents, drive roots and top-level folders are never accepted. (The default location without a marker is accepted for install, so that upgrades work, but never for purge.) | `Get-GkDataDirectoryState`, `Get-GkDataLocationProblems` | helper self-test |
 | `-ProgramDataDir` contains `%` (an environment variable reference such as `%ProgramData%`) | Refused by install and by purge. Paths are taken literally and never expanded, so the folder that is checked is the folder that is used; the uninstaller lists and deletes only the path the check returned. | `Get-GkDataLocationProblems`, `ConvertTo-GkComparablePath`, `scripts/uninstall.ps1` | helper self-test |
 | A folder above the data folder is a junction or link | Refused by install and by purge, whether or not the data folder itself exists yet: every existing folder above it, up to but not including the drive root, must be an ordinary folder. | `Get-GkDataDirectoryState` | helper self-test |
-| An upgrade keeps a config the new version would refuse | The install stops before the existing service or program folder is touched, and says what to edit. New and kept configs are checked with the packaged validator first. | `Test-GkConfigWithPackage` | helper self-test; installer flow parse-checked |
+| An upgrade keeps a config the new version would refuse | The install stops before the existing service or program folder is touched, and says what to edit. New and kept configs are checked with the packaged validator first. | `Test-GkConfigWithPackage` | helper self-test; upgrade job (`http://` gateway, then `verify_tls = false`, kept from 0.1.0) |
 | The config that will be in use (new or kept) sets `listen_port = 0` | The install stops before the existing service or program folder is touched: Windows would pick a different port at every start, so the installed service would have no known address. The service's own validator still accepts 0. | `Test-GkConfigWithPackage` | helper self-test (needs a wheel); installer flow parse-checked |
 | The kept config uses a non-default port | The health check after install uses the port from the config in use. | installer | parse-checked |
 | The data folder is not in the default location and a user runs the self-check script | The installer records the config path in the program folder and the script passes it on every command. | `Write-GkConfigPointer`, `Check-MyProxy.cmd` | helper self-test |
@@ -144,7 +146,7 @@ The `install-e2e` job in `.github/workflows/ci.yml` runs on a hosted Windows run
 elevated, disposable machine) for every pull request and every push to `main`. It uses
 made-up tenant, client and scope identifiers and a made-up API key, a stand-in HTTPS
 gateway on loopback (`tests/e2e/standin_gateway.py`) with a certificate authority created
-in the job, and no sign-in. It does the following and fails if any check does not hold.
+in the job, and, for the sign-in steps, a stand-in sign-in service. It does the following and fails if any check does not hold.
 
 1. **Inputs.** Builds the wheel. Copies the runner's Python to a folder under
    `C:\Program Files` (the runner's own Python is in a folder standard users can write
@@ -189,14 +191,54 @@ in the job, and no sign-in. It does the following and fails if any check does no
    an API key is refused before the agent is asked.
 6. **Logs and gateway.** The service log shows the refused requests, no traceback and no
    pipe security alert; neither it nor the agent log contains the API key the probes
-   sent. The stand-in gateway received no forwarded request.
-7. **Uninstall.** Runs the copy of `uninstall.ps1` in the program folder while an agent is
-   running: service, logon task, agent processes, pipe and program folder are gone;
-   `config.toml` (unchanged), the logs, the marker and a placeholder file in the user's
-   token cache folder are kept. Then runs `uninstall.ps1 -Purge` from the release folder:
-   the data folder and that cache folder are gone, and ProgramData, the rest of the
-   profile, the release folder and Python are untouched. A third run, with nothing
-   installed, exits with 0.
+   sent. Up to this point the stand-in gateway has received no forwarded request.
+7. **Sign-in, token injection and streaming.** First, the installed agent code is given an
+   authority on `127.0.0.1` as `auth.tenant_id`: it reports `authority_unavailable`
+   because MSAL asks Microsoft's instance discovery about the host and is told it is not
+   an authority (`invalid_instance`), so a stand-in cannot simply be put on loopback under
+   its own name. The job therefore uses the national-cloud authority form that
+   `auth.tenant_id` accepts, `https://login.microsoftonline.us/<tenant>` (a host MSAL
+   knows, so it skips instance discovery), adds hosts-file entries that point that name
+   at `127.0.0.1` and `::1`, and runs a stand-in sign-in service there
+   (`tests/e2e/standin_idp.py`) with a certificate from the job's certificate authority.
+   The default trust store refuses that certificate; only the agents trust it, through
+   `REQUESTS_CA_BUNDLE` set in the command file their task runs. Nothing turns
+   certificate verification off, and the product code is the code that ships.
+   An administrator edit sets that authority and `auth_flow = "device_code"`; the service
+   restarts. Each of the two standard users gets an agent (the logon task's program and
+   arguments, console interpreter, debug logging) and runs `azure-ai-gatekeeper login`:
+   the agent fetches the OpenID configuration, starts a device code flow, logs the
+   instructions, polls until the stand-in approves (one `authorization_pending`, then
+   tokens), reports the account, and writes its DPAPI-encrypted cache. The two users get
+   different identities. Then, from each user's own process (`tests/e2e/signed_client.py`):
+   - every API key style of the README table (`Authorization: Bearer`, `x-api-key`,
+     `api-key`, `Ocp-Apim-Subscription-Key`, `x-goog-api-key`, `?key=`) is forwarded once
+     with `Authorization: Bearer <a token the stand-in issued to that user>` and the API key
+     in `Ocp-Apim-Subscription-Key` and `api-key`; `x-api-key` and `x-goog-api-key` are not
+     passed on, and `?key=` is taken out of the query while other parameters stay. The
+     gateway records SHA-256 fingerprints and the token's identity claims, not values;
+   - both users send requests at the same time: every request of each user carried a
+     token issued to that user and never one issued to the other;
+   - a server-sent event stream (six events, one second apart) reaches the client event
+     by event: each one arrives before the gateway sends the next;
+   - a 401 with a claims challenge from the gateway makes the agent redeem its refresh
+     token with that challenge as a JSON `claims` parameter (the stand-in refuses anything
+     else, as the OpenID Connect specification requires), and the request is sent again
+     with the new token and answered 200; a gateway that answers 401 every time gets
+     exactly two attempts and the client gets the gateway's 401;
+   - a restarted agent reports the user as signed in and serves a request from its
+     encrypted cache, with no device code or token request to the sign-in service.
+   Finally every service log, agent debug log, client output, both stand-ins' records,
+   `config.toml` and both encrypted caches are searched for every access, ID and refresh
+   token and device code the stand-in issued (also for JWT signatures alone, in UTF-8 and
+   UTF-16): none is found. The API key is in no service or agent log.
+8. **Uninstall.** Runs the copy of `uninstall.ps1` in the program folder while both
+   signed-in agents are running: service, logon task, agent processes, pipe and program
+   folder are gone; `config.toml` (unchanged), the logs, the marker and both users' token
+   caches are kept. Then runs `uninstall.ps1 -Purge` from the release folder: the data
+   folder and both cache folders are gone ("Token caches in 2 of N local user profiles"),
+   and ProgramData, the rest of the profiles, the release folder and Python are untouched.
+   A third run, with nothing installed, exits with 0.
 
 ### Where the install job differs from a real deployment
 
@@ -206,11 +248,20 @@ in the job, and no sign-in. It does the following and fails if any check does no
   same arguments as the standard user, who is not logged on, so the agent runs in
   session 0 without a desktop instead of in a user's desktop session. The tray icon and
   everything else that needs a desktop is not exercised.
-- **Nobody signs in.** The agent's one contact with the outside is the anonymous metadata
-  request MSAL makes for the made-up tenant, which the sign-in service answers with an
-  error. No token exists, so no request is forwarded: header rewriting, streaming, the
-  retry after a 401 from the gateway and the token cache are covered by the unit and
-  integration tests only, with a stand-in token provider.
+- **The sign-in service and the gateway are stand-ins.** The sign-in service answers
+  under `login.microsoftonline.us` because the runner's hosts file says so, approves every
+  device code without anyone signing in, and issues tokens signed with a key that exists
+  only in that process; the stand-in gateway does not validate them. Nothing is
+  exchanged with Microsoft Entra ID except the anonymous instance-discovery and metadata
+  requests MSAL makes for the made-up tenant and for the loopback authority.
+- **The agents trust the stand-in through `REQUESTS_CA_BUNDLE`**, set in the command file
+  their task runs. A deployment trusts Microsoft's public certificates and does not set it.
+  The variable replaces, for the HTTPS requests of the agent process (MSAL's), the
+  certificate list `requests` otherwise uses.
+- **The signed-in agents run with the console interpreter and debug logging**, started by
+  their own tasks through that command file, instead of the logon task's windowless
+  interpreter. Program and arguments are otherwise the logon task's. The device code flow
+  is used because it needs no browser; the broker (WAM) and browser flows are not run.
 - **Python is a copy** of the runner's installation, not a machine-wide installation made
   by the Python installer, and it is passed with `-PythonExe`.
 - **The `.cmd` wrappers for installing and uninstalling are not run** (they ask for
@@ -218,16 +269,66 @@ in the job, and no sign-in. It does the following and fails if any check does no
 - **One runner image.** Windows Server as provided by the hosted runner, Windows
   PowerShell 5.1 for the scripts, one Python version, default folders and default port.
 
+### The upgrade job
+
+The `upgrade-e2e` job installs 0.1.0 (commit `3c2ab8c`) on a hosted runner as its README
+says, then runs the current installer over it. 0.1.0 is put together as a release folder
+in `C:\Tools\azure-ai-gatekeeper` (the README's example): the tagged sources, the wheel
+built from them in `dist\` (the 0.1.0 installer installs that before it falls back to the
+sources) and the pinned `nssm.exe` in `tools\`. The machine-wide Python is first on
+`PATH`, where the 0.1.0 installer looks for it. That installer also prefers an
+`nssm.exe` on `PATH` to its `tools\` copy, and the runner image has one (installed by
+Chocolatey), so the 0.1.0 service runs under that NSSM, not the pinned one.
+
+1. **0.1.0 as its README says does not finish.** Its installer (unattended command line,
+   Windows PowerShell 5.1) installs the package and the agent's dependencies into the
+   machine-wide Python, writes `config.toml`, registers the NSSM service, and then fails
+   at `Start-Service`: the file starts with a UTF-8 byte-order mark (Windows PowerShell
+   5.1's `Set-Content -Encoding UTF8`), which the 0.1.0 service cannot parse
+   (`tomllib.TOMLDecodeError` in its log). The logon task is never registered and nothing
+   answers on the port. This is the defect 0.2.0 fixed (CHANGELOG, "Installation").
+2. **Upgrade from that state.** The current installer takes over the unmarked default data
+   folder (`legacy-default`), keeps `config.toml` byte for byte except for the mark, which
+   it removes with a warning, removes the 0.1.0 service before anything else, and leaves
+   everything the install job checks after an install (service, folders, access lists,
+   logon task, health with the new version; the 0.1.0 tracebacks already in the service
+   log are not counted). The data folder now carries the marker, the content of every
+   0.1.0 log file is still in the log folder (NSSM, configured by both releases to rotate
+   its files, renames them with a time stamp when the service starts), and the 0.1.0
+   package stays in the machine-wide Python, unused.
+   `uninstall.ps1 -Purge` then removes the service, logon task, program folder and data
+   folder, lists the machine-wide package as kept, and leaves it and the 0.1.0 release
+   folder in place.
+3. **0.1.0 repaired by an administrator.** 0.1.0 is installed again on the clean runner
+   (it fails the same way), the mark is removed by hand and the 0.1.0 installer run again
+   without settings: it keeps the file, its service runs and answers as 0.1.0, and its
+   logon task starts the machine-wide `pythonw.exe`.
+4. **Refused configurations.** With `upstream_base_url` set to an `http://` URL, and then
+   with `verify_tls = false`, the current installer stops with "would be refused by the
+   version being installed. Nothing has been changed; the installed version keeps
+   running." and the validator's reason, before its step 2. Service, NSSM parameters,
+   logon task, `config.toml`, the data folder's access list and marker, the absence of a
+   program folder and the machine-wide package are unchanged, and the 0.1.0 service still
+   answers.
+5. **Upgrade from the running 0.1.0**, with the original file restored: the same checks as
+   in step 2, without a mark to remove; the service and logon task of 0.1.0 are replaced.
+   Then `-Purge` as in step 2.
+
 ### Not exercised anywhere
 
-- A real Entra ID tenant, a real sign-in (broker, browser or device code), and a real
-  Azure AI Gateway.
+- A real Entra ID tenant, a real sign-in (broker, browser, or device code with a person
+  approving it), a token a real gateway validates, Continuous Access Evaluation with real
+  claims, and a real Azure AI Gateway.
+- Refresh because a token expired (the install job's refreshes are triggered by the
+  gateway's 401), and an agent that must sign in again because its refresh token is no
+  longer accepted.
 - A session host with users logged on through Remote Desktop: the logon trigger, one
   agent per session, the tray icon, and two interactive users at the same time.
 - An agent the service must refuse because it runs under the wrong account (a squatted
   pipe name) on a real installation; the unit tests cover that with one account.
 - Custom `-InstallDir`, `-ProgramDataDir`, `-ListenPort`, `-WheelhouseDir`, the
-  interactive prompts of the installer, and upgrading from an earlier release's layout.
+  interactive prompts of the installer, and upgrades from releases other than 0.1.0 or
+  with a 0.1.0 that used the native Windows-service wrapper instead of NSSM.
 - Installer failure paths on a real machine (untrusted inputs, a data folder that must be
   moved aside, a service that does not come up); their helpers are covered by the helper
   self-test.

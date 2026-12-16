@@ -27,6 +27,7 @@ Runs using Python stdlib only (no third-party packages required in SYSTEM).
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,6 +70,8 @@ from .win_security import (
 logger = logging.getLogger(__name__)
 
 _CLAIMS_RE = re.compile(r'claims="([^"]+)"')
+# Longest base64 claims challenge that is decoded and passed on.
+_MAX_CLAIMS_CHALLENGE_CHARS = 8192
 _STREAM_CHUNK_SIZE = 16384
 
 # Host names a local harness may legitimately use to reach the loopback listener.
@@ -203,10 +206,33 @@ def _openai_error_body(message: str, error_type: str, code: str) -> bytes:
 
 
 def _extract_claims_challenge(www_authenticate: str | None) -> str | None:
+    """Return the claims challenge of a ``WWW-Authenticate`` header as JSON text, or None.
+
+    Microsoft Entra ID and the resources it protects send the challenge
+    base64-encoded (``claims="eyJ..."``). MSAL's ``claims_challenge`` and the
+    ``claims`` parameter of the token request take the decoded JSON object, so
+    the value is decoded here. A value that is not base64 of a JSON object is
+    ignored: the token is still refreshed once, without claims, instead of
+    sending the sign-in service a parameter it would reject.
+    """
     if not www_authenticate:
         return None
     m = _CLAIMS_RE.search(www_authenticate)
-    return m.group(1) if m else None
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if not raw or len(raw) > _MAX_CLAIMS_CHALLENGE_CHARS:
+        return None
+    # Both base64 alphabets are in use; padding is often left out.
+    standard = raw.replace("-", "+").replace("_", "/")
+    standard += "=" * (-len(standard) % 4)
+    try:
+        parsed = json.loads(base64.b64decode(standard, validate=True).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return json.dumps(parsed, separators=(",", ":"))
 
 
 def _build_ssl_context(cfg: AppConfig) -> ssl.SSLContext:
